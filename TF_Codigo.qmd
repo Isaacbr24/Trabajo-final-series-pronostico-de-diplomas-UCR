@@ -1,0 +1,1336 @@
+---
+title: "Pronóstico de los diplomas otorgados por la Universidad de Costa Rica"
+subtitle: "Trabajo final de Series de Tiempo: comparación y selección de modelos (código reproducible)"
+author: "Andrea Collado"
+date: today
+date-format: "D [de] MMMM [de] YYYY"
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-title: "Contenido"
+    code-fold: show
+    code-tools: true
+    embed-resources: true
+    fig-width: 8
+    fig-height: 5
+    fig-dpi: 100
+execute:
+  echo: true
+  warning: false
+  message: false
+editor_options:
+  chunk_output_type: console
+---
+
+# 0. Configuración
+
+Los paquetes, la paleta de colores, el tema gráfico y las funciones auxiliares se definen una sola vez aquí y se reutilizan en todo el documento.
+
+```{r}
+#| label: paquetes
+library(astsa)      # acf2(), ccf2()
+library(car)        # leveneTest() (Brown-Forsythe)
+library(dplyr)
+library(forecast)   # hw(), Arima(), tslm(), forecast(), accuracy(), checkresiduals()
+library(ggplot2)
+library(kableExtra)
+library(knitr)
+library(patchwork)
+library(tseries)    # adf.test(), jarque.bera.test()
+
+# Paleta institucional accesible de la UCR (Centro de Informática, a partir del Manual de
+# Identidad Visual de la OCI). Colores principales y secundarios usados en este documento:
+paleta_ucr <- c(
+  celeste_ucr = "#00C0F3", azul1 = "#0C344E", azul2 = "#02477B", negro = "#000000",
+  blanco = "#FFFFFF", gris1 = "#F2F2F2", gris2 = "#666666", gris3 = "#232323",
+  cafe1 = "#B76E11", cafe3 = "#670000", naranja3 = "#F37021",
+  celeste2 = "#8ED8F8", celeste3 = "#BAD2ED", verde4 = "#008641"
+)
+
+# Roles en los gráficos sobre fondo blanco. Azul 2, Gris 2, Verde 4 y Café 1 superan 3:1 de
+# contraste; Naranja 3 (2,94:1) se usa solo como resaltado con etiqueta o en marcas gruesas.
+# Los celestes se reservan para rellenos (bandas de intervalos).
+paleta <- c(
+  azul    = paleta_ucr[["azul2"]],     # serie principal
+  naranja = paleta_ucr[["naranja3"]],  # resaltado, pronóstico, modelo elegido
+  verde   = paleta_ucr[["verde4"]],    # inicio de la prueba
+  cafe    = paleta_ucr[["cafe1"]],     # serie secundaria
+  gris    = paleta_ucr[["gris2"]]      # contexto
+)
+
+theme_set(
+  theme_minimal(base_size = 11) +
+    theme(
+      text = element_text(color = paleta_ucr[["gris3"]]),
+      axis.text = element_text(color = paleta_ucr[["gris2"]]),
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold", size = 11, color = paleta_ucr[["azul1"]]),
+      strip.text = element_text(face = "bold", color = paleta_ucr[["azul1"]])
+    )
+)
+
+# Versión con letra más grande para las figuras que se exportan a la presentación
+tema_presentacion <- theme(
+  text = element_text(size = 14), axis.text = element_text(size = 12),
+  plot.title = element_text(size = 14), strip.text = element_text(size = 13),
+  legend.text = element_text(size = 12), plot.caption = element_text(size = 11, color = paleta_ucr[["gris2"]])
+)
+eje_miles <- scale_y_continuous(labels = function(x) format(x, big.mark = " ", scientific = FALSE))
+
+options(knitr.kable.NA = "\u2014")       # celdas vacías en los cuadros
+dir.create("figuras", showWarnings = FALSE)  # figuras en PNG para el artículo y la presentación
+```
+
+```{r}
+#| label: funciones-auxiliares
+# Formato numérico: espacio como separador de miles y coma decimal
+fmt <- function(x, d = 2) formatC(x, format = "f", digits = d, big.mark = " ", decimal.mark = ",")
+
+# Cuadro con estilo común
+cuadro <- function(df, caption, digits = 2, col.names = names(df), align = NULL, linea = NULL) {
+  tab <- kable(
+    df, caption = caption, digits = digits, col.names = col.names, align = align,
+    booktabs = TRUE, format.args = list(big.mark = " ", decimal.mark = ",")
+  ) %>%
+    kable_styling(latex_options = c("scale_down", "hold_position"), full_width = FALSE)
+  if (!is.null(linea)) tab <- row_spec(tab, linea, hline_after = TRUE)
+  tab
+}
+
+# Métricas de entrenamiento y prueba a partir de un objeto forecast
+metricas <- function(fc, real = y_test) {
+  a <- accuracy(fc, real)
+  c(
+    RMSE_Train = a["Training set", "RMSE"], MAE_Train = a["Training set", "MAE"],
+    MAPE_Train = a["Training set", "MAPE"], RMSE_Test = a["Test set", "RMSE"],
+    MAE_Test = a["Test set", "MAE"], MAPE_Test = a["Test set", "MAPE"]
+  )
+}
+
+# Métricas a partir de vectores (para modelos con retransformación propia, como el logito)
+metricas_vec <- function(real, pred) {
+  e <- as.numeric(real) - as.numeric(pred)
+  c(RMSE = sqrt(mean(e^2)), MAE = mean(abs(e)), MAPE = 100 * mean(abs(e / as.numeric(real))))
+}
+
+# Valor p de la prueba de autocorrelación de checkresiduals():
+# Ljung-Box para ETS/ARIMA (gl = p + q + P + Q) y Breusch-Godfrey para tslm
+p_autocor <- function(modelo, lag) {
+  out <- NULL
+  invisible(capture.output(out <- checkresiduals(modelo, lag = lag, plot = FALSE)))
+  out$p.value
+}
+
+# Agrupación por decenio para las pruebas de homocedasticidad
+decenio <- function(tiempos) {
+  droplevels(cut(
+    floor(as.numeric(tiempos)),
+    breaks = c(1975, 1979, 1989, 1999, 2009, 2019, 2029),
+    labels = c("1976-79", "1980-89", "1990-99", "2000-09", "2010-19", "2020-26")
+  ))
+}
+
+# Diagnóstico integral de residuos: gráficos + cuadro resumen de valores p
+# (independencia, normalidad, homocedasticidad y efectos ARCH). La homocedasticidad se prueba
+# entre decenios y entre la primera y la segunda mitad de la muestra: la segunda prueba detecta
+# una varianza que crece o decrece de forma sostenida en el tiempo.
+diagnosticar <- function(modelo, nombre, lag_lb = 12, graficos = TRUE) {
+  res <- residuals(modelo)
+  grupo <- decenio(time(res))
+  tt <- as.numeric(time(res))
+  mitad <- factor(tt >= median(tt), labels = c("primera", "segunda"))
+  if (graficos) {
+    acf2(res, max.lag = 24, main = paste("ACF y PACF de residuos -", nombre))
+    checkresiduals(modelo, lag = lag_lb)
+  }
+  data.frame(
+    Modelo         = nombre,
+    LB_10          = p_autocor(modelo, 10),
+    LB_12          = p_autocor(modelo, 12),
+    LB_24          = p_autocor(modelo, 24),
+    Shapiro        = shapiro.test(res)$p.value,
+    Brown_Forsythe = car::leveneTest(as.numeric(res) ~ grupo, center = median)[["Pr(>F)"]][1],
+    BF_mitades     = car::leveneTest(as.numeric(res) ~ mitad, center = median)[["Pr(>F)"]][1],
+    Fligner        = fligner.test(as.numeric(res) ~ grupo)$p.value,
+    ARCH           = Box.test(res^2, lag = lag_lb, type = "Ljung-Box")$p.value
+  )
+}
+
+# Valores p legibles: "<0,0001" cuando son muy pequeños
+fmt_p <- function(p) ifelse(is.na(p), "\u2014", ifelse(p < 1e-4, "<0,0001", formatC(p, format = "f", digits = 4, decimal.mark = ",")))
+
+cuadro_diag <- function(df, caption) {
+  df[-1] <- lapply(df[-1], fmt_p)
+  cuadro(
+    df, caption, digits = 0,
+    col.names = c("Modelo", "LB (10)", "LB (12)", "LB (24)", "Shapiro-Wilk", "Brown-Forsythe (decenios)",
+                  "Brown-Forsythe (mitades)", "Fligner-Killeen", "ARCH (LB res²)"),
+    align = c("l", rep("r", 8))
+  )
+}
+
+# Regla de validez: sin autocorrelación, con varianza constante y sin efectos ARCH (5 %)
+cumple_supuestos <- function(d) d$LB_12 > 0.05 & d$Brown_Forsythe > 0.05 & d$BF_mitades > 0.05 & d$ARCH > 0.05
+
+# Prueba t individual de coeficientes (convención del curso)
+prueba_t_arima <- function(modelo, nombre_modelo) {
+  coefs  <- coef(modelo)
+  ee     <- sqrt(diag(vcov(modelo)))
+  t_val  <- abs(coefs / ee)
+  gl     <- length(residuals(modelo)) - length(coefs)
+  t_crit <- qt(0.975, df = gl)
+  cat("\n--- Significancia de parámetros:", nombre_modelo, "---\n")
+  res_t <- data.frame(
+    Parametro     = names(coefs),
+    Estimacion    = round(coefs, 4),
+    Error_Est     = round(ee, 4),
+    Estadistico_t = round(t_val, 4),
+    Valor_Critico = round(t_crit, 4),
+    Rechaza_H0    = t_val > t_crit,
+    row.names     = NULL
+  )
+  print(res_t)
+  invisible(res_t)
+}
+
+# Etiqueta legible de un modelo Arima, por ejemplo "SARIMA(0,0,0)(1,1,1)[2]"
+etiqueta_arima <- function(m) {
+  o <- arimaorder(m)
+  if (length(o) == 3) return(sprintf("ARIMA(%s)", paste(o, collapse = ",")))
+  sprintf("SARIMA(%s)(%s)[%d]", paste(o[1:3], collapse = ","), paste(o[4:6], collapse = ","), o[7])
+}
+```
+
+# 1. Datos
+
+Se carga el conjunto de datos original con periodicidad semestral desde 1976, al que se agregó la información del primer semestre de 2026 (1976-1 a 2026-1, $m = 2$, $n = 101$), y el archivo de proyecciones demográficas de la población de 17 a 24 años (2026-2 a 2100-1, $n = 148$).
+
+Ambos archivos usan punto y coma (;) como separador de columnas, coma (,) como decimal y codificación UTF-8 con BOM. Para evitar problemas de codificación con los nombres que llevan tilde (`Año`, `Variación %`), las columnas se renombran a nombres sin caracteres especiales. Los archivos deben estar en la misma carpeta que este `.qmd` (no se usa `setwd()`, para que el código corra en cualquier computadora).
+
+<!-- PENDIENTE: agregar el enlace exacto a la fuente de cada archivo (requisito del trabajo). -->
+
+```{r}
+#| label: datos
+## 1.1 Importación
+leer_csv <- function(archivo) read.csv2(archivo, check.names = FALSE, fileEncoding = "UTF-8-BOM")
+
+diplomas <- leer_csv("Diplomas_Pob17-24-Sem_1976-2026.csv")
+names(diplomas) <- c("periodo", "diplomas", "pob1724", "crecimiento", "anio")
+
+pob1724_proy <- leer_csv("datos_proyeccion-pob17-24-semestral-2026-2100.csv")
+names(pob1724_proy) <- c("periodo", "pob1724", "variacion")
+
+stopifnot(nrow(diplomas) == 101, nrow(pob1724_proy) == 148, !anyNA(diplomas$diplomas))
+
+## 1.2 Objetos de serie temporal
+y_7626 <- ts(diplomas$diplomas, start = c(1976, 1), frequency = 2)       # diplomas otorgados
+y_8026 <- window(y_7626, start = c(1980, 1))                              # ventana 1980-1 a 2026-1 (n = 93)
+
+x_7626   <- ts(diplomas$pob1724, start = c(1976, 1), frequency = 2)       # población 17-24 observada
+xcp_7626 <- ts(diplomas$crecimiento, start = c(1976, 1), frequency = 2)
+x_26100   <- ts(pob1724_proy$pob1724, start = c(2026, 2), frequency = 2)  # población 17-24 proyectada
+xcp_26100 <- ts(pob1724_proy$variacion, start = c(2026, 2), frequency = 2)
+
+## 1.3 Partición común: prueba = 6 semestres (2023-2 a 2026-1)
+y_test     <- window(y_7626, start = c(2023, 2), end = c(2026, 1))
+y_train_76 <- window(y_7626, start = c(1976, 1), end = c(2023, 1))  # n = 95
+y_train_80 <- window(y_7626, start = c(1980, 1), end = c(2023, 1))  # n = 87
+h_test     <- length(y_test)
+
+x_test     <- window(x_7626, start = c(2023, 2), end = c(2026, 1))
+x_train_80 <- window(x_7626, start = c(1980, 1), end = c(2023, 1))
+
+## 1.4 Transformación logarítmica
+logy_7626     <- log(y_7626)
+logy_train_76 <- log(y_train_76)
+logy_train_80 <- log(y_train_80)
+logx_7626     <- log(x_7626)
+logx_train_80 <- window(logx_7626, start = c(1980, 1), end = c(2023, 1))
+
+## 1.5 Horizonte del pronóstico final (9 semestres: 2026-2 a 2030-2)
+h_final <- 9
+```
+
+# 2. Exploración inicial
+
+Se hace con la serie completa.
+
+## 2.1 Cuadro 1: estadística descriptiva
+
+El Cuadro 1 muestra que la media y la desviación estándar crecen con el tiempo, lo que sugiere una transformación estabilizadora de la varianza. En cada familia se compara el logaritmo con la escala original y se conserva la escala en la que los residuos tienen varianza constante. El máximo de diplomas se alcanzó en el primer semestre de 2022 (`r fmt(max(y_7626), 0)`).
+
+```{r}
+#| label: cuadro-1
+resumir_diplomas <- function(df, etiqueta) {
+  df %>%
+    summarise(
+      Periodo  = etiqueta,
+      n        = n(),
+      Total    = sum(diplomas),
+      Minimo   = min(diplomas),
+      Maximo   = max(diplomas),
+      Media    = mean(diplomas),
+      Desv_Est = sd(diplomas)
+    )
+}
+
+diplomas_df <- diplomas %>%
+  mutate(decada = cut(anio, breaks = c(1975, 1979, 1989, 1999, 2009, 2019, 2029),
+                      labels = c("1976-1979", "1980-1989", "1990-1999", "2000-2009", "2010-2019", "2020-2026")))
+
+tabla_decadas <- diplomas_df %>%
+  group_by(decada) %>%
+  group_modify(~ resumir_diplomas(.x, as.character(.y$decada))) %>%
+  ungroup() %>%
+  select(-decada)
+
+# periodo tiene formato "AAAA-S", por lo que la comparación de texto respeta el orden temporal
+consolidados <- bind_rows(
+  resumir_diplomas(diplomas_df, "Total: 1976-1 a 2026-1"),
+  resumir_diplomas(filter(diplomas_df, periodo <= "2023-1"), "Entrenamiento: 1976-1 a 2023-1"),
+  resumir_diplomas(filter(diplomas_df, periodo >= "1980-1", periodo <= "2023-1"), "Entrenamiento: 1980-1 a 2023-1"),
+  resumir_diplomas(filter(diplomas_df, periodo >= "2023-2"), "Prueba: 2023-2 a 2026-1")
+)
+
+cuadro_1 <- bind_rows(tabla_decadas, consolidados)
+
+cuadro(
+  cuadro_1,
+  caption = "Cuadro 1. UCR: estadística descriptiva de los diplomas otorgados por decenio y por partición, 1976-1 a 2026-1",
+  digits = c(0, 0, 0, 0, 0, 2, 2),
+  col.names = c("Periodo", "n", "Total", "Mínimo", "Máximo", "Media", "Desv. est."),
+  align = c("l", rep("r", 6)),
+  linea = nrow(tabla_decadas)
+) %>%
+  row_spec((nrow(tabla_decadas) + 1):nrow(cuadro_1), bold = TRUE)
+```
+
+## 2.2 Serie en nivel y en logaritmo (1976-2026)
+
+Las líneas verticales marcan el inicio del conjunto de entrenamiento en 1980 y el inicio del conjunto de prueba en 2023-2.
+
+```{r}
+#| label: graf-serie
+#| fig-height: 6
+marcas_cortes <- list(
+  geom_vline(xintercept = 1980, linetype = "dashed", color = paleta[["naranja"]], linewidth = 0.85),
+  geom_vline(xintercept = 2023.5, linetype = "longdash", color = paleta[["verde"]], linewidth = 1.1)
+)
+
+sy <- autoplot(y_7626) + geom_line(color = paleta[["azul"]], linewidth = 0.7) + marcas_cortes +
+  labs(title = "Serie original (nivel)", x = "Año", y = "Diplomas otorgados")
+
+slogy <- autoplot(logy_7626) + geom_line(color = paleta[["azul"]], linewidth = 0.7) + marcas_cortes +
+  labs(title = "Transformación logarítmica", x = "Año", y = "ln(Diplomas otorgados)")
+
+fig_serie <- sy / slogy
+fig_serie
+ggsave("figuras/fig01_serie_nivel_log.png", fig_serie, width = 8, height = 6, dpi = 300, bg = "white")
+```
+
+Separando los semestres se ven mejor la estacionalidad (el I semestre otorga casi el doble de títulos que el II) y el estancamiento desde 2022.
+
+```{r}
+#| label: graf-semestres
+df_sem <- data.frame(
+  tiempo   = as.numeric(time(y_8026)),
+  semestre = factor(cycle(y_8026), labels = c("I semestre", "II semestre")),
+  titulos  = as.numeric(y_8026)
+)
+fin_sem <- df_sem %>% group_by(semestre) %>% slice_max(tiempo, n = 1)
+
+fig_semestres <- ggplot(df_sem, aes(tiempo, titulos, color = semestre)) +
+  annotate("rect", xmin = 2023.5, xmax = 2026.25, ymin = -Inf, ymax = Inf, fill = paleta_ucr[["gris1"]]) +
+  annotate("text", x = 2024.9, y = 250, label = "Prueba", color = paleta_ucr[["gris2"]], size = 3.8) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.5) +
+  geom_text(data = fin_sem, aes(label = semestre), hjust = -0.15, size = 4, fontface = "bold", show.legend = FALSE) +
+  scale_color_manual(values = c(paleta[["azul"]], paleta[["naranja"]])) +
+  scale_x_continuous(breaks = seq(1980, 2025, 5), expand = expansion(mult = c(0.01, 0.17))) +
+  scale_y_continuous(labels = function(x) format(x, big.mark = " "), limits = c(0, 4300)) +
+  labs(title = "Títulos otorgados por semestre, 1980-1 a 2026-1", x = NULL, y = "Títulos otorgados", color = NULL) +
+  theme(legend.position = "top", legend.justification = "left")
+fig_semestres
+ggsave("figuras/fig04_titulos_por_semestre.png", fig_semestres + tema_presentacion,
+       width = 8.2, height = 5.4, dpi = 300, bg = "white")
+```
+
+## 2.3 Estacionalidad
+
+```{r}
+#| label: graf-estacionalidad
+#| fig-height: 6
+ggseasonplot(y_7626, year.labels = FALSE) +
+  labs(title = "Patrón estacional semestral (nivel, 1976-2026)", y = "Diplomas")
+
+ggseasonplot(logy_7626, year.labels = FALSE) +
+  labs(title = "Patrón estacional semestral (logaritmo, 1976-2026)", y = "ln(Diplomas)")
+
+seasony <- ggsubseriesplot(y_7626) + scale_x_discrete(labels = c("I", "II")) +
+  labs(title = "Serie original (nivel)", x = "Semestre", y = "Diplomas otorgados")
+
+seasonylog <- ggsubseriesplot(logy_7626) + scale_x_discrete(labels = c("I", "II")) +
+  labs(title = "Transformación logarítmica", x = "Semestre", y = "ln(Diplomas otorgados)")
+
+seasony / seasonylog
+```
+
+## 2.4 Correlogramas
+
+```{r}
+#| label: graf-correlogramas
+#| fig-height: 7
+par(mfrow = c(2, 2))
+acf(y_7626, lag.max = 24, main = "ACF - Nivel (1976)")
+pacf(y_7626, lag.max = 24, main = "PACF - Nivel (1976)")
+acf(logy_7626, lag.max = 24, main = "ACF - Logaritmo (1976)")
+pacf(logy_7626, lag.max = 24, main = "PACF - Logaritmo (1976)")
+par(mfrow = c(1, 1))
+```
+
+# 3. Suavizamiento exponencial
+
+Se descartan el suavizamiento exponencial simple y el método de Holt sin estacionalidad, dado que la serie semestral ($m = 2$) presenta simultáneamente tendencia creciente y estacionalidad marcada.
+
+## 3.1 Correlogramas de las dos ventanas de entrenamiento
+
+```{r}
+#| label: acf-ventanas
+acf2(y_train_76, max.lag = 24, main = "ACF y PACF - Serie original (1976-1 a 2023-1)")
+acf2(y_train_80, max.lag = 24, main = "ACF y PACF - Serie original (1980-1 a 2023-1)")
+acf2(logy_train_76, max.lag = 24, main = "ACF y PACF - Logaritmo (1976-1 a 2023-1)")
+acf2(logy_train_80, max.lag = 24, main = "ACF y PACF - Logaritmo (1980-1 a 2023-1)")
+```
+
+## 3.2 Ajuste de los modelos Holt-Winters
+
+Se ajustan siete especificaciones en cada ventana (nivel y logaritmo). El argumento `biasadj = TRUE` (*bias adjustment*, ajuste por sesgo de retransformación) del paquete `forecast` corrige la subestimación sistemática que ocurre al devolver un pronóstico desde la escala logarítmica ($\lambda = 0$) hacia la escala original.
+
+Cuando se modela $W_t = \ln(Y_t)$ y se obtiene un pronóstico puntual $\hat{W}_{T+h\vert{}T}$ con varianza del error $\sigma_h^2$, la distribución condicional de $Y_{T+h}$ es log-normal:
+
+* **Sin ajuste (`biasadj = FALSE`, valor por defecto):** $\exp(\hat{W}_{T+h\vert{}T})$ corresponde a la **mediana** de la distribución de pronóstico en la escala original, que es menor que la media.
+* **Con ajuste (`biasadj = TRUE`):** se aplica la corrección de segundo orden para recuperar la **media**:
+
+$$\hat{Y}_{T+h\vert{}T} = \exp\left(\hat{W}_{T+h\vert{}T}\right) \left(1 + \frac{\sigma_h^2}{2}\right)$$
+
+* **Comparabilidad:** `biasadj` solo cambia el pronóstico puntual; la verosimilitud, el AICc y los intervalos de predicción son idénticos con y sin ajuste. Además, el AICc de los modelos en nivel no es comparable con el de los modelos en logaritmo (la variable respuesta es distinta), por lo que entre escalas se compara con el error fuera de muestra.
+* **Interpretación institucional:** para la planificación operativa (PAOI), un pronóstico con ajuste representa el valor esperado de diplomas por semestre.
+
+```{r}
+#| label: hw-ajuste
+especificaciones_hw <- list(
+  hw1 = list(seasonal = "multiplicative", damped = FALSE, lambda = NULL, biasadj = FALSE, etiqueta = "HW multiplicativo (nivel)"),
+  hw2 = list(seasonal = "multiplicative", damped = TRUE,  lambda = NULL, biasadj = FALSE, etiqueta = "HW multiplicativo amortiguado (nivel)"),
+  hw3 = list(seasonal = "additive",       damped = FALSE, lambda = 0,    biasadj = FALSE, etiqueta = "HW aditivo sin ajuste (logaritmo)"),
+  hw4 = list(seasonal = "additive",       damped = TRUE,  lambda = 0,    biasadj = FALSE, etiqueta = "HW aditivo sin ajuste y amortiguado (logaritmo)"),
+  hw5 = list(seasonal = "additive",       damped = FALSE, lambda = 0,    biasadj = TRUE,  etiqueta = "HW aditivo ajustado (logaritmo)"),
+  hw6 = list(seasonal = "additive",       damped = TRUE,  lambda = 0,    biasadj = TRUE,  etiqueta = "HW aditivo ajustado y amortiguado (logaritmo)"),
+  hw7 = list(seasonal = "additive",       damped = TRUE,  lambda = NULL, biasadj = FALSE, etiqueta = "HW aditivo amortiguado (nivel)")
+)
+
+ajustar_hw <- function(esp, y) {
+  hw(y, seasonal = esp$seasonal, damped = esp$damped, lambda = esp$lambda, biasadj = esp$biasadj, h = h_test)
+}
+
+hw_76 <- lapply(especificaciones_hw, ajustar_hw, y = y_train_76)  # 1976-1 a 2023-1 (n = 95)
+hw_80 <- lapply(especificaciones_hw, ajustar_hw, y = y_train_80)  # 1980-1 a 2023-1 (n = 87)
+```
+
+## 3.3 Cuadro 2: métricas de los modelos Holt-Winters
+
+```{r}
+#| label: cuadro-2
+tabla_hw <- bind_rows(lapply(c("1976" = "76", "1980" = "80"), function(v) {
+  modelos <- get(paste0("hw_", v))
+  bind_rows(lapply(names(modelos), function(id) {
+    data.frame(
+      id = paste0(id, "_", v),
+      Ventana = ifelse(v == "76", "1976-1 a 2023-1", "1980-1 a 2023-1"),
+      Modelo = especificaciones_hw[[id]]$etiqueta,
+      AICc = modelos[[id]]$model$aicc,
+      t(metricas(modelos[[id]]))
+    )
+  }))
+}))
+
+cuadro(
+  select(tabla_hw, -id),
+  caption = "Cuadro 2. UCR: modelos Holt-Winters en entrenamiento y prueba común (2023-2 a 2026-1)",
+  digits = c(0, 0, rep(2, 7)),
+  col.names = c("Ventana", "Especificación", "AICc", "RMSE Entr.", "MAE Entr.", "MAPE Entr. (%)",
+                "RMSE Prueba", "MAE Prueba", "MAPE Prueba (%)"),
+  align = c("l", "l", rep("r", 7)),
+  linea = 7
+)
+```
+
+```{r}
+#| label: hw-mejor
+mejor_hw <- tabla_hw[which.min(tabla_hw$RMSE_Test), ]
+```
+
+El Cuadro 2 muestra que el mejor modelo fuera de muestra es el **`r mejor_hw$Modelo`** en la ventana `r mejor_hw$Ventana`: RMSE Prueba = `r fmt(mejor_hw$RMSE_Test)`, MAE Prueba = `r fmt(mejor_hw$MAE_Test)` y MAPE Prueba = `r fmt(mejor_hw$MAPE_Test)` %. En entrenamiento registra RMSE = `r fmt(mejor_hw$RMSE_Train)`, MAE = `r fmt(mejor_hw$MAE_Train)`, MAPE = `r fmt(mejor_hw$MAPE_Train)` % y AICc = `r fmt(mejor_hw$AICc)`.
+
+### 3.3.1 Cuadro 3: supuestos de los Holt-Winters aditivos amortiguados
+
+```{r}
+#| label: hw-diagnostico
+todos_hw <- c(setNames(hw_76, paste0(names(hw_76), "_76")), setNames(hw_80, paste0(names(hw_80), "_80")))
+ids_diag_hw <- c("hw4_76", "hw6_76", "hw7_76", "hw4_80", "hw6_80", "hw7_80")
+diag_hw <- bind_rows(lapply(ids_diag_hw, function(id) {
+  fila <- tabla_hw[tabla_hw$id == id, ]
+  diagnosticar(todos_hw[[id]], paste0(fila$Modelo, " (", substr(fila$Ventana, 1, 4), "-2023)"), graficos = FALSE)
+}))
+diag_hw$id <- ids_diag_hw
+cuadro_diag(select(diag_hw, -id), "Cuadro 3. Valores p de las pruebas sobre los residuos de los Holt-Winters aditivos amortiguados")
+
+# Finalista: menor RMSE de prueba entre los modelos que cumplen la regla de validez
+validos_hw <- diag_hw$id[cumple_supuestos(diag_hw)]
+fila_hw_final <- tabla_hw %>% filter(id %in% validos_hw) %>% slice_min(RMSE_Test, n = 1)
+hw_final_fc <- todos_hw[[fila_hw_final$id]]
+diag_hw_final <- diag_hw[diag_hw$id == fila_hw_final$id, ]
+```
+
+En logaritmo, la varianza de los residuos disminuye entre la primera y la segunda mitad de la muestra (Brown-Forsythe por mitades, valor p: `r fmt_p(diag_hw$BF_mitades[diag_hw$id == "hw4_80"])` para hw4 desde 1980): la serie se vuelve proporcionalmente más estable a medida que crece, y el logaritmo corrige de más. Por eso esas versiones no cumplen la regla de validez.
+
+**Finalista de suavizamiento exponencial:** `r fila_hw_final$Modelo`, ventana `r fila_hw_final$Ventana`. Es el de menor RMSE de prueba (`r fmt(fila_hw_final$RMSE_Test)`) entre los que no tienen autocorrelación ni heterocedasticidad (Brown-Forsythe por decenios, valor p: `r fmt_p(diag_hw_final$Brown_Forsythe)`; por mitades: `r fmt_p(diag_hw_final$BF_mitades)`). No cumple normalidad (Shapiro-Wilk, valor p: `r fmt_p(diag_hw_final$Shapiro)`), por lo que sus intervalos gaussianos deben leerse con cautela. El de menor RMSE del Cuadro 2 (la misma especificación desde 1976) no es elegible: sus residuos son heterocedásticos entre decenios (Brown-Forsythe, valor p: `r fmt_p(diag_hw$Brown_Forsythe[diag_hw$id == "hw7_76"])`) y tienen efectos ARCH (valor p: `r fmt_p(diag_hw$ARCH[diag_hw$id == "hw7_76"])`), porque en 1976 y 1977 el patrón semestral estaba invertido.
+
+```{r}
+#| label: hw-finalista
+hw_final_fc$model
+checkresiduals(hw_final_fc, lag = 12)
+```
+
+# 4. SARIMA
+
+El ajuste se realiza directamente sobre `y_train_80` con `lambda = 0` dentro de `Arima()`.
+
+## 4.1 Estacionariedad e identificación del orden
+
+```{r}
+#| label: diferencias
+d1_logy_80    <- diff(logy_train_80, lag = 1)  # d = 1, D = 0
+d2_logy_80    <- diff(logy_train_80, lag = 2)  # d = 0, D = 1
+d1_d2_logy_80 <- diff(d1_logy_80, lag = 2)     # d = 1, D = 1
+```
+
+```{r}
+#| label: graf-diferencias
+#| fig-height: 7
+graf_dif <- function(serie, color, titulo, eje_y) {
+  autoplot(serie) + geom_line(color = paleta[[color]], linewidth = 0.65) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = paleta[["naranja"]]) +
+    labs(title = titulo, x = "Año", y = eje_y)
+}
+
+graf_dif(d1_logy_80, "azul", "Primera diferencia ordinaria: (1 - B) ln(Y_t)", "Cambio log.") /
+  graf_dif(d2_logy_80, "verde", "Diferencia estacional (s = 2): (1 - B^2) ln(Y_t)", "Cambio interanual") /
+  graf_dif(d1_d2_logy_80, "cafe", "Doble diferenciación: (1 - B)(1 - B^2) ln(Y_t)", "Doble diferencia")
+```
+
+### 4.1.1 Pruebas formales de raíz unitaria
+
+```{r}
+#| label: adf
+adf.test(d1_logy_80)     # d = 1, D = 0
+adf.test(d2_logy_80)     # d = 0, D = 1
+adf.test(d1_d2_logy_80)  # d = 1, D = 1
+
+cat("ndiffs (KPSS) sobre logy_train_80:", ndiffs(logy_train_80), "\n")
+cat("nsdiffs sobre logy_train_80:", nsdiffs(logy_train_80), "\n")
+cat("ndiffs tras la diferencia estacional:", ndiffs(d2_logy_80), "\n")
+```
+
+### 4.1.2 Correlogramas de las series diferenciadas
+
+```{r}
+#| label: acf-diferencias
+acf2(d1_logy_80,    max.lag = 24, main = "ACF y PACF - (1 - B) ln(Y_t) [d=1, D=0]")
+acf2(d2_logy_80,    max.lag = 24, main = "ACF y PACF - (1 - B^2) ln(Y_t) [d=0, D=1]")
+acf2(d1_d2_logy_80, max.lag = 24, main = "ACF y PACF - (1 - B)(1 - B^2) ln(Y_t) [d=1, D=1]")
+```
+
+* **Diferencia estacional (`d2_logy_80`, $d = 0, D = 1$):** en la ACF, los primeros rezagos son 0,08 (rezago 1) y −0,30 (rezago 2, periodo estacional $s = 2$), con decaimiento moderado en rezagos estacionales posteriores (−0,25 en el 6, 0,26 en el 8, −0,23 en el 11). En la PACF destacan −0,31 en el rezago 2 y −0,32 en el 6. El patrón en el rezago estacional 2 es compatible con $(0,1,1)_2$, $(1,1,0)_2$ o $(1,1,1)_2$, con componente no estacional reducido o nulo ($p, q \in \{0, 1\}$).
+* **Doble diferenciación (`d1_d2_logy_80`, $d = 1, D = 1$):** la ACF tiene rezagos significativos en 1 (−0,28), 2 (−0,30), 5 (0,36), 6 (−0,29) y 8 (0,30), y la PACF muestra los cuatro primeros rezagos negativos y relevantes. Ese patrón, junto con `ndiffs(d2_logy_80) = 0`, apunta a sobrediferenciación ordinaria.
+
+## 4.2 Modelos candidatos y estimación
+
+Nomenclatura `sarima[número]_80_[órdenes]`, ventana 1980-1 a 2023-1:
+
+1. `sarima1_80_001_011`: $\text{SARIMA}(0,0,1)(0,1,1)_2$
+2. `sarima2_80_100_011`: $\text{SARIMA}(1,0,0)(0,1,1)_2$
+3. `sarima3_80_101_011`: $\text{SARIMA}(1,0,1)(0,1,1)_2$
+4. `sarima4_80_011_011`: $\text{SARIMA}(0,1,1)(0,1,1)_2$ (contraste con $d = 1$)
+5. `sarima5_80_111_011`: $\text{SARIMA}(1,1,1)(0,1,1)_2$ (contraste con $d = 1$)
+
+```{r}
+#| label: sarima-funciones
+ajustar_sarima <- function(order, seasonal, y = y_train_80, lambda = 0, ...) {
+  Arima(y, order = order, seasonal = list(order = seasonal, period = 2), lambda = lambda, ...)
+}
+
+# Fila de métricas para un modelo SARIMA (corrige el error del chunk original: tabla_sarima no existía)
+evaluar_sarima <- function(modelo, nombre = etiqueta_arima(modelo)) {
+  data.frame(
+    Ventana = "1980-1 a 2023-1",
+    Modelo  = nombre,
+    AIC = modelo$aic, AICc = modelo$aicc, BIC = modelo$bic,
+    t(metricas(forecast(modelo, h = h_test)))
+  )
+}
+```
+
+```{r}
+#| label: sarima-estimacion
+sarima1_80_001_011 <- ajustar_sarima(c(0, 0, 1), c(0, 1, 1))
+sarima2_80_100_011 <- ajustar_sarima(c(1, 0, 0), c(0, 1, 1))
+sarima3_80_101_011 <- ajustar_sarima(c(1, 0, 1), c(0, 1, 1))
+sarima4_80_011_011 <- ajustar_sarima(c(0, 1, 1), c(0, 1, 1))
+sarima5_80_111_011 <- ajustar_sarima(c(1, 1, 1), c(0, 1, 1))
+
+sarima_iniciales <- list(sarima1_80_001_011, sarima2_80_100_011, sarima3_80_101_011,
+                         sarima4_80_011_011, sarima5_80_111_011)
+
+invisible(lapply(sarima_iniciales, function(m) prueba_t_arima(m, etiqueta_arima(m))))
+```
+
+## 4.3 Cuadro 4: métricas de los modelos SARIMA iniciales
+
+```{r}
+#| label: cuadro-4
+tabla_sarima <- bind_rows(lapply(sarima_iniciales, evaluar_sarima))
+
+col_sarima <- c("Ventana", "Especificación", "AIC", "AICc", "BIC", "RMSE Entr.", "MAE Entr.",
+                "MAPE Entr. (%)", "RMSE Prueba", "MAE Prueba", "MAPE Prueba (%)")
+
+cuadro(
+  tabla_sarima,
+  caption = "Cuadro 4. UCR: modelos SARIMA en entrenamiento (1980-1 a 2023-1) y prueba común (2023-2 a 2026-1)",
+  digits = c(0, 0, rep(2, 9)), col.names = col_sarima, align = c("l", "l", rep("r", 9)), linea = 3
+)
+```
+
+* **Mejor desempeño fuera de muestra:** `SARIMA(1,0,1)(0,1,1)[2]` registra el menor error en prueba (RMSE = `r fmt(tabla_sarima$RMSE_Test[3])`, MAPE = `r fmt(tabla_sarima$MAPE_Test[3])` %).
+* **Criterios de información:** los modelos más parsimoniosos sin diferencia ordinaria, `SARIMA(1,0,0)(0,1,1)[2]` y `SARIMA(0,0,1)(0,1,1)[2]`, tienen los menores AICc (`r fmt(tabla_sarima$AICc[2])` y `r fmt(tabla_sarima$AICc[1])`).
+* **Evidencia contra la doble diferenciación:** con $d = 1, D = 1$ el RMSE de entrenamiento baja levemente, pero el de prueba sube a `r fmt(tabla_sarima$RMSE_Test[4])` y `r fmt(tabla_sarima$RMSE_Test[5])`, lo que confirma la sobrediferenciación.
+
+### 4.3.1 Supuestos de los tres mejores modelos iniciales
+
+```{r}
+#| label: sarima-diag-iniciales
+diag_sarima_ini <- bind_rows(lapply(sarima_iniciales[1:3], function(m) {
+  print(autoplot(m) + ggtitle(paste("Raíces inversas -", etiqueta_arima(m))))
+  diagnosticar(m, etiqueta_arima(m))
+}))
+cuadro_diag(diag_sarima_ini, "Valores p de las pruebas sobre los residuos de los SARIMA iniciales")
+```
+
+## 4.4 Nueva estimación
+
+Ninguno de los tres modelos resultó en ruido blanco (Ljung-Box con 12 rezagos, $p < 0,05$). Según la metodología de Box-Jenkins, se inspeccionan los rezagos activos del correlograma residual y se prueban especificaciones parsimoniosas que capturen la estructura estacional de orden superior observada en la PACF de `d2_logy_80` (picos en los rezagos pares 2 y 6):
+
+* `sarima6_80_000_011`, $\text{SARIMA}(0,0,0)(0,1,1)_2$: estacional puro, porque en sarima1 y sarima2 ni `ma1` ni `ar1` fueron significativos.
+* `sarima7_80_000_210`, $\text{SARIMA}(0,0,0)(2,1,0)_2$: captura los rezagos estacionales $B^2$ y $B^4$.
+* `sarima8_80_000_211`, $\text{SARIMA}(0,0,0)(2,1,1)_2$: combina AR estacional de orden 2 con MA estacional de orden 1.
+* `sarima9_80_000_111`, $\text{SARIMA}(0,0,0)(1,1,1)_2$: reducción de sarima8, porque `sar2` no fue significativo.
+
+```{r}
+#| label: sarima-nuevos
+sarima6_80_000_011 <- ajustar_sarima(c(0, 0, 0), c(0, 1, 1))
+sarima7_80_000_210 <- ajustar_sarima(c(0, 0, 0), c(2, 1, 0))
+sarima8_80_000_211 <- ajustar_sarima(c(0, 0, 0), c(2, 1, 1))
+sarima9_80_000_111 <- ajustar_sarima(c(0, 0, 0), c(1, 1, 1))
+
+sarima_nuevos <- list(sarima6_80_000_011, sarima7_80_000_210, sarima8_80_000_211, sarima9_80_000_111)
+invisible(lapply(sarima_nuevos, function(m) prueba_t_arima(m, etiqueta_arima(m))))
+
+tabla_sarima_ampliada <- bind_rows(tabla_sarima, bind_rows(lapply(sarima_nuevos, evaluar_sarima)))
+
+cuadro(
+  tabla_sarima_ampliada,
+  caption = "Cuadro 5. UCR: todos los modelos SARIMA estimados, ventana 1980-1 a 2023-1",
+  digits = c(0, 0, rep(2, 9)), col.names = col_sarima, align = c("l", "l", rep("r", 9)), linea = 5
+)
+```
+
+```{r}
+#| label: sarima-diag-nuevos
+diag_sarima_nuevos <- bind_rows(lapply(sarima_nuevos, function(m) {
+  print(autoplot(m) + ggtitle(paste("Raíces inversas -", etiqueta_arima(m))))
+  diagnosticar(m, etiqueta_arima(m))
+}))
+cuadro_diag(diag_sarima_nuevos, "Cuadro 6. Valores p de las pruebas sobre los residuos de los SARIMA reestimados")
+```
+
+### 4.4.1 Verificación: inclusión de deriva
+
+Con $d + D = 1$, `Arima()` permite agregar una deriva (crecimiento sostenido de $\ln Y_t$). Se verifica si conviene incluirla en el modelo seleccionado.
+
+```{r}
+#| label: sarima-deriva
+sarima9_deriva <- ajustar_sarima(c(0, 0, 0), c(1, 1, 1), include.drift = TRUE)
+prueba_t_arima(sarima9_deriva, "SARIMA(0,0,0)(1,1,1)[2] con deriva")
+evaluar_sarima(sarima9_deriva, "SARIMA(0,0,0)(1,1,1)[2] con deriva")[, c("AICc", "RMSE_Test", "MAPE_Test")]
+```
+
+La deriva mejora el AICc, pero implica un crecimiento sostenido de aproximadamente `r fmt(100 * (exp(2 * coef(sarima9_deriva)[["drift"]]) - 1), 1)` % anual, que no es coherente con la desaceleración de la serie desde 2013 ni con la reducción proyectada de la población de 17 a 24 años, y eleva el RMSE de prueba a `r fmt(evaluar_sarima(sarima9_deriva)$RMSE_Test)`. Por esa razón se mantiene el modelo sin deriva.
+
+### 4.4.2 Verificación de la escala
+
+Se reestima la estructura elegida en escala original y se buscan otras especificaciones en esa escala ($p, q \in \{0, 1, 2\}$, $P, Q \in \{0, 1\}$, $D = 1$).
+
+```{r}
+#| label: sarima-escala
+sarima9_nivel <- ajustar_sarima(c(0, 0, 0), c(1, 1, 1), lambda = NULL)
+prueba_t_arima(sarima9_nivel, "SARIMA(0,0,0)(1,1,1)[2] en escala original")
+
+rejilla <- expand.grid(p = 0:2, q = 0:2, P = 0:1, Q = 0:1)
+busqueda_nivel <- bind_rows(lapply(seq_len(nrow(rejilla)), function(i) {
+  o <- unlist(rejilla[i, ], use.names = FALSE)
+  m <- tryCatch(ajustar_sarima(c(o[1], 0, o[2]), c(o[3], 1, o[4]), lambda = NULL), error = function(e) NULL)
+  if (is.null(m)) return(NULL)
+  gl <- length(residuals(m)) - length(coef(m))
+  signif <- length(coef(m)) == 0 || isTRUE(all(abs(coef(m) / sqrt(diag(m$var.coef))) > qt(0.975, gl)))
+  dg <- diagnosticar(m, etiqueta_arima(m), graficos = FALSE)
+  data.frame(Modelo = etiqueta_arima(m), AICc = m$aicc, Signif = ifelse(signif, "Sí", "No"),
+             LB_12 = dg$LB_12, Shapiro = dg$Shapiro, BF_mitades = dg$BF_mitades,
+             RMSE_Test = metricas(forecast(m, h = h_test))[["RMSE_Test"]])
+})) %>% arrange(AICc)
+
+cuadro(
+  mutate(head(busqueda_nivel, 12), across(c(LB_12, Shapiro, BF_mitades), fmt_p)),
+  caption = "Cuadro 7. SARIMA en escala original: las 12 especificaciones con menor AICc",
+  digits = c(0, 2, 0, 0, 0, 0, 2),
+  col.names = c("Especificación", "AICc", "Coeficientes significativos", "Ljung-Box p (12)", "Shapiro-Wilk p",
+                "Brown-Forsythe p (mitades)", "RMSE Prueba"),
+  align = c("l", rep("r", 6))
+)
+mejor_nivel <- busqueda_nivel %>% filter(Signif == "Sí", Modelo != "SARIMA(0,0,0)(0,1,0)[2]") %>% slice(1)
+```
+
+En escala original, `sar1` y `sma1` dejan de ser significativos. En la búsqueda, el modelo de menor AICc con todos sus coeficientes significativos, `r mejor_nivel$Modelo`, tiene autocorrelación en los residuos (Ljung-Box con 12 rezagos, valor p: `r fmt_p(mejor_nivel$LB_12)`) y no es normal (Shapiro-Wilk, valor p: `r fmt_p(mejor_nivel$Shapiro)`). Además, sus parámetros AR y MA casi se cancelan. Los modelos sin autocorrelación no tienen coeficientes significativos. Ningún SARIMA en escala original cumple la regla de validez, así que el finalista de la familia se mantiene en logaritmo.
+
+### 4.4.3 Finalista SARIMA
+
+```{r}
+#| label: sarima-finalista
+fila_s9 <- tabla_sarima_ampliada[nrow(tabla_sarima_ampliada), ]
+diag_s9 <- diag_sarima_nuevos[4, ]
+```
+
+**`SARIMA(0,0,0)(1,1,1)[2]` en logaritmo** (`sarima9_80_000_111`) es el finalista de la familia SARIMA:
+
+* **Significancia, estacionariedad e invertibilidad:** `sar1` = `r fmt(coef(sarima9_80_000_111)[["sar1"]], 4)` y `sma1` = `r fmt(coef(sarima9_80_000_111)[["sma1"]], 4)` son significativos al 5 % y cumplen $\vert\Phi_1\vert < 1$ y $\vert\Theta_1\vert < 1$.
+* **Criterios de información:** tiene el menor AICc de la familia (`r fmt(fila_s9$AICc)`).
+* **Supuestos:** Ljung-Box (12), valor p: `r fmt_p(diag_s9$LB_12)`; Shapiro-Wilk: `r fmt_p(diag_s9$Shapiro)`; Brown-Forsythe por decenios: `r fmt_p(diag_s9$Brown_Forsythe)`; ARCH: `r fmt_p(diag_s9$ARCH)`. Sin embargo, la varianza de sus residuos disminuye entre la primera y la segunda mitad de la muestra (Brown-Forsythe por mitades, valor p: `r fmt_p(diag_s9$BF_mitades)`): compite como finalista de su familia, pero no es elegible como modelo final.
+* **Prueba:** RMSE = `r fmt(fila_s9$RMSE_Test)`, MAE = `r fmt(fila_s9$MAE_Test)`, MAPE = `r fmt(fila_s9$MAPE_Test)` %.
+
+Nota: `sar1` y `sma1` tienen signos opuestos y magnitudes cercanas en $B^2$ ($1 + 0{,}83B^2$ frente a $1 + 0{,}65B^2$), por lo que se cancelan en parte. Por eso su pronóstico se parece mucho a repetir el semestre homólogo del año anterior.
+
+# 5. Regresión y regresión dinámica
+
+Preparación de datos y covariables (1980-1 en adelante):
+
+* tendencia determinística ($t$);
+* variable dicotómica estacional (`S1` = 1 en el I semestre, mediante `seasonaldummy()`);
+* población de 17 a 24 años en nivel y en logaritmo;
+* intervenciones del modelo original: `crisis80` (1980-1 a 1982-2, crisis económica) y `pandemia` (2020-1 a 2022-2);
+* intervención redefinida `virtualidad` (2020-1 a 2021-2): la UCR suspendió la presencialidad el 16 de marzo de 2020 y la retomó desde el I ciclo de 2022 ([Circular R-69-2021](https://www.rectoria.ucr.ac.cr/site/wp-content/uploads/2021/11/r-69-2021.pdf)), así que 2022 no debe marcarse como periodo de pandemia;
+* valores atípicos aditivos (pulsos), que se construyen más adelante a partir de un criterio explícito.
+
+## 5.1 Covariables
+
+```{r}
+#| label: covariables
+anio_8026    <- floor(as.numeric(time(y_8026)))
+periodo_8026 <- diplomas$periodo[diplomas$anio >= 1980]
+idx_tr <- seq_along(y_train_80)                            # 1:87  (1980-1 a 2023-1)
+idx_te <- (length(y_train_80) + 1):length(y_8026)          # 88:93 (2023-2 a 2026-1)
+
+cov_8026 <- data.frame(
+  t           = seq_along(y_8026),
+  S1          = as.numeric(seasonaldummy(y_8026)),
+  x           = as.numeric(window(x_7626, start = c(1980, 1))),
+  logx        = as.numeric(window(logx_7626, start = c(1980, 1))),
+  crisis80    = as.numeric(anio_8026 %in% 1980:1982),
+  pandemia    = as.numeric(anio_8026 %in% 2020:2022),
+  virtualidad = as.numeric(anio_8026 %in% 2020:2021)
+)
+
+# Matriz xreg a partir de nombres de columnas e índices
+xm <- function(cols, idx) as.matrix(cov_8026[idx, cols, drop = FALSE])
+```
+
+## 5.2 Exploración visual
+
+### 5.2.1 La serie y su covariable
+
+```{r}
+#| label: graf-covariable
+#| fig-height: 6
+df_graf4 <- data.frame(
+  anio        = as.numeric(time(y_7626)),
+  diplomas    = as.numeric(y_7626),
+  pob_17_24_k = as.numeric(x_7626) / 1000,
+  ldip        = as.numeric(logy_7626),
+  lpob        = as.numeric(logx_7626)
+)
+
+estilo_base <- list(
+  geom_vline(xintercept = 1980, linetype = "dashed", color = paleta[["naranja"]], linewidth = 0.7),
+  geom_vline(xintercept = 2023.5, linetype = "dashed", color = paleta[["verde"]], linewidth = 0.7),
+  theme(plot.title = element_text(face = "bold", size = 10))
+)
+p1 <- ggplot(df_graf4, aes(anio, diplomas)) + geom_line(color = paleta[["azul"]], linewidth = 0.65) + eje_miles +
+  labs(title = "Diplomas otorgados (nivel)", x = NULL, y = "Diplomas") + estilo_base
+p2 <- ggplot(df_graf4, aes(anio, pob_17_24_k)) + geom_line(color = paleta[["azul"]], linewidth = 0.65) + eje_miles +
+  labs(title = "Población 17-24 años (nivel)", x = NULL, y = "Miles de personas") + estilo_base
+p3 <- ggplot(df_graf4, aes(anio, ldip)) + geom_line(color = paleta[["azul"]], linewidth = 0.65) +
+  labs(title = "Diplomas otorgados (logaritmo)", x = "Año", y = "ln(Diplomas)") + estilo_base
+p4 <- ggplot(df_graf4, aes(anio, lpob)) + geom_line(color = paleta[["azul"]], linewidth = 0.65) +
+  labs(title = "Población 17-24 años (logaritmo)", x = "Año", y = "ln(Población 17-24)") + estilo_base
+
+(p1 + p3) / (p2 + p4)
+```
+
+### 5.2.2 Correlación cruzada
+
+Función de correlación cruzada muestral entre $\ln(\text{Diplomas})$ y $\ln(\text{Pobl 17-24})$ tras aplicar la diferencia estacional $(1 - B^2)$ en la ventana de entrenamiento (1980-1 a 2023-1).
+
+```{r}
+#| label: ccf
+ccf2(diff(logy_train_80, 2), diff(logx_train_80, 2), max.lag = 12,
+     main = "CCF: (1 - B^2) ln(y) vs (1 - B^2) ln(x)")
+```
+
+La covariable demográfica diferenciada no exhibe una correlación cruzada fuerte ni un desfase dominante, por lo que se contrasta su aporte dentro de los modelos de regresión estática y dinámica.
+
+## 5.3 Regresión estática (`tslm` con `lambda = 0`)
+
+Los modelos se estiman con un `data` de serie temporal para poder pronosticar con `newdata` y evaluarlos en el mismo conjunto de prueba que las demás familias. M4 reemplaza las intervenciones de X3 por la `virtualidad` (2020-1 a 2021-2), por las razones explicadas al inicio de esta sección.
+
+```{r}
+#| label: reg-estatica
+datos_tr  <- ts(cbind(y = as.numeric(y_train_80), cov_8026[idx_tr, ]), start = c(1980, 1), frequency = 2)
+nuevos_te <- cov_8026[idx_te, ]
+
+reg1_80 <- tslm(y ~ t + S1 + x, data = datos_tr, lambda = 0)                                # nivel poblacional
+reg2_80 <- tslm(y ~ t + S1 + logx, data = datos_tr, lambda = 0)                             # log(población)
+reg3_80 <- tslm(y ~ t + S1 + logx + crisis80 + pandemia, data = datos_tr, lambda = 0)       # + intervenciones (X3)
+reg4_80 <- tslm(y ~ t + S1 + logx + virtualidad, data = datos_tr, lambda = 0)               # intervención corregida
+
+summary(reg1_80)
+summary(reg2_80)
+summary(reg3_80)
+summary(reg4_80)
+```
+
+### 5.3.1 Cuadro 8: comparación de las regresiones estáticas
+
+```{r}
+#| label: cuadro-7
+regs <- list(
+  "M1: t + S1 + Pobl 17-24"                    = reg1_80,
+  "M2: t + S1 + ln(Pobl 17-24)"                = reg2_80,
+  "M3: t + S1 + ln(Pobl 17-24) + crisis80 + pandemia" = reg3_80,
+  "M4: t + S1 + ln(Pobl 17-24) + virtualidad"   = reg4_80
+)
+
+tabla_reg <- bind_rows(lapply(names(regs), function(nm) {
+  m <- regs[[nm]]
+  cvm <- CV(m)
+  data.frame(
+    Modelo = nm, AICc = cvm[["AICc"]], BIC = cvm[["BIC"]], R2_aj = cvm[["AdjR2"]],
+    BG_12 = p_autocor(m, 12),
+    t(metricas(forecast(m, newdata = nuevos_te)))
+  )
+}))
+fila_reg_final <- tabla_reg[which.min(tabla_reg$AICc), ]
+
+cuadro(
+  mutate(tabla_reg, BG_12 = fmt_p(BG_12)),
+  caption = "Cuadro 8. UCR: regresiones estáticas (log-lineales) en entrenamiento y prueba común",
+  digits = c(0, 2, 2, 4, 0, rep(2, 6)),
+  col.names = c("Modelo", "AICc", "BIC", "R² aj.", "BG (12) p", "RMSE Entr.", "MAE Entr.", "MAPE Entr. (%)",
+                "RMSE Prueba", "MAE Prueba", "MAPE Prueba (%)"),
+  align = c("l", rep("r", 10))
+)
+
+reg_final_nombre <- tabla_reg$Modelo[which.min(tabla_reg$AICc)]
+reg_final <- regs[[reg_final_nombre]]
+```
+
+**Finalista de regresión estática** (menor AICc): `r reg_final_nombre`. Sus residuos presentan autocorrelación (Breusch-Godfrey con 12 rezagos, valor p: `r fmt_p(fila_reg_final$BG_12)`), así que los errores estándar de MCO no son válidos; esto motiva la regresión dinámica. Además, la tendencia lineal extrapola un crecimiento que no ocurrió en 2023-2026, lo que explica su error de prueba alto (RMSE = `r fmt(fila_reg_final$RMSE_Test)`). Las diferencias de AICc entre M1 a M4 son pequeñas; ninguna regresión estática pronostica bien porque todas comparten la tendencia lineal.
+
+```{r}
+#| label: reg-residuos
+acf2(residuals(reg_final), max.lag = 24, main = "ACF y PACF de residuos de la regresión estática finalista")
+checkresiduals(reg_final, lag = 12)
+```
+
+## 5.4 Regresión dinámica (errores ARIMA)
+
+Se compara el modelo original con la batería X3 con un modelo nuevo, estimado en logaritmo y en escala original.
+
+### 5.4.1 Modelo original: X3 con errores $(2,0,0)(1,0,0)_2$
+
+```{r}
+#| label: dyn-loglin
+cols_X3 <- c("t", "S1", "logx", "crisis80", "pandemia")
+
+dyn_loglin <- Arima(
+  y_train_80, order = c(2, 0, 0), seasonal = list(order = c(1, 0, 0), period = 2),
+  xreg = xm(cols_X3, idx_tr), lambda = 0
+)
+dyn_loglin
+prueba_t_arima(dyn_loglin, "Log-lineal X3 (2,0,0)(1,0,0)[2]")
+autoplot(dyn_loglin)
+```
+
+Problemas de X3 que corrige el modelo nuevo:
+
+1. `crisis80` no es significativa.
+2. `pandemia` incluye 2022, que ya fue presencial y en el que los diplomas se recuperaron; esto diluye el efecto de la virtualidad.
+3. La elasticidad de la población es negativa y no significativa.
+4. La tendencia lineal determinística supone que el crecimiento continúa, cuando la serie está estancada desde 2022.
+
+### 5.4.2 Detección de valores atípicos (regla |z| > 3)
+
+Se ajusta un modelo auxiliar con la batería X3 depurada (sin `crisis80` y con `virtualidad` en lugar de `pandemia`). Las observaciones cuyo residuo estandarizado supera 3 en valor absoluto se tratan como valores atípicos aditivos mediante variables pulso, siguiendo el análisis de intervención de Box y Tiao y el uso de variables indicadoras de valores extremos del Tema 7 del curso.
+
+```{r}
+#| label: atipicos
+dyn_aux <- Arima(
+  y_train_80, order = c(2, 0, 0), seasonal = list(order = c(1, 0, 0), period = 2),
+  xreg = xm(c("t", "S1", "logx", "virtualidad"), idx_tr), lambda = 0
+)
+z_aux <- residuals(dyn_aux) / sqrt(dyn_aux$sigma2)
+pos_atipicos <- which(abs(z_aux) > 3)
+data.frame(Periodo = periodo_8026[pos_atipicos], Diplomas = as.numeric(y_train_80)[pos_atipicos],
+           z = round(as.numeric(z_aux)[pos_atipicos], 2))
+
+# Una variable pulso por cada atípico (p. ej., ao1992_1)
+cols_ao <- paste0("ao", sub("-", "_", periodo_8026[pos_atipicos]))
+for (i in seq_along(pos_atipicos)) cov_8026[[cols_ao[i]]] <- as.numeric(cov_8026$t == pos_atipicos[i])
+
+ggplot(data.frame(anio = as.numeric(time(z_aux)), z = as.numeric(z_aux)), aes(anio, z)) +
+  geom_hline(yintercept = c(-3, 3), linetype = "dashed", color = paleta[["naranja"]]) +
+  geom_line(color = paleta[["azul"]]) + geom_point(color = paleta[["azul"]], size = 1) +
+  labs(title = "Residuos estandarizados del modelo auxiliar", x = "Año", y = "z")
+```
+
+<!-- PENDIENTE: confirmar si hay una explicación institucional para los valores bajos de 1992-1 y 2004-2. -->
+
+### 5.4.3 Modelo nuevo 1: regresión dinámica con intervenciones y errores SARIMA
+
+Este modelo sigue la recomendación del Tema 7: cuando la serie no es estacionaria, conviene diferenciarla para evitar una regresión espuria. Se usa la estructura de errores del finalista SARIMA, $(0,0,0)(1,1,1)_2$. Con $D = 1$, la diferencia estacional anula `S1` y convierte $t$ en una constante (una deriva, descartada en 4.4.1), por lo que ambas se excluyen. Se parte de $\ln(\text{Pobl 17-24})$ más las intervenciones.
+
+```{r}
+#| label: dyn-loglin2
+cols_dyn2_completo <- c("logx", "virtualidad", cols_ao)
+dyn_loglin2_completo <- Arima(
+  y_train_80, order = c(0, 0, 0), seasonal = list(order = c(1, 1, 1), period = 2),
+  xreg = xm(cols_dyn2_completo, idx_tr), lambda = 0
+)
+prueba_t_arima(dyn_loglin2_completo, "SARIMA(0,0,0)(1,1,1)[2] + ln(Pobl) + intervenciones")
+
+# ln(Pobl 17-24) no es significativa: se estima el modelo reducido
+cols_dyn2 <- c("virtualidad", cols_ao)
+dyn_loglin2 <- Arima(
+  y_train_80, order = c(0, 0, 0), seasonal = list(order = c(1, 1, 1), period = 2),
+  xreg = xm(cols_dyn2, idx_tr), lambda = 0
+)
+dyn_loglin2
+prueba_t_arima(dyn_loglin2, "SARIMA(0,0,0)(1,1,1)[2] + intervenciones")
+autoplot(dyn_loglin2)
+
+cat("AICc con ln(Pobl):", round(dyn_loglin2_completo$aicc, 2),
+    "| AICc reducido:", round(dyn_loglin2$aicc, 2),
+    "| AICc SARIMA9 sin intervenciones:", round(sarima9_80_000_111$aicc, 2), "\n")
+```
+
+Como el modelo comparte la variable respuesta, la transformación y el orden de diferenciación con `sarima9_80_000_111`, su AICc es directamente comparable: las intervenciones mejoran el ajuste respecto del SARIMA univariado.
+
+**Misma especificación en escala original.** Como en las otras familias, se reestima sin transformación para verificar la varianza de los residuos (los diagnósticos están en el Cuadro 10). Su AICc no es comparable con el de la versión en logaritmo.
+
+```{r}
+#| label: dyn-nivel2
+dyn_nivel2_completo <- Arima(
+  y_train_80, order = c(0, 0, 0), seasonal = list(order = c(1, 1, 1), period = 2),
+  xreg = xm(cols_dyn2_completo, idx_tr)
+)
+prueba_t_arima(dyn_nivel2_completo, "Escala original: SARIMA(0,0,0)(1,1,1)[2] + ln(Pobl) + intervenciones")
+
+dyn_nivel2 <- Arima(
+  y_train_80, order = c(0, 0, 0), seasonal = list(order = c(1, 1, 1), period = 2),
+  xreg = xm(cols_dyn2, idx_tr)
+)
+dyn_nivel2
+prueba_t_arima(dyn_nivel2, "Escala original: SARIMA(0,0,0)(1,1,1)[2] + intervenciones")
+```
+
+## 5.5 Modelo logito (Verhulst) con cota demográfica
+
+### 5.5.1 Estimación de la capacidad de carga $k$
+
+La estimación de $k$ en una trayectoria acotada tipo logito / Verhulst se hace en cuatro etapas:
+
+1. **Valores candidatos:** se define un intervalo para $k$ estrictamente superior al máximo de `y_train_80`, para que $k - Y_t > 0$, con 200 valores equiespaciados.
+2. **Regresores:** índice temporal y variable estacional del entrenamiento (1980-1 a 2023-1).
+3. **Evaluación:** para cada $k$ se aplica $z_t = \ln\left(\frac{Y_t}{k - Y_t}\right)$, se ajusta `tslm` con tendencia y estacionalidad, se retransforma con $\hat{Y}_t = \frac{k}{1 + e^{-\hat{z}_t}}$ y se calcula el RMSE en escala original.
+4. **Selección:** se elige el $k$ que minimiza el RMSE.
+
+```{r}
+#| label: logito-k
+t_tr  <- cov_8026$t[idx_tr]
+S1_tr <- cov_8026$S1[idx_tr]
+y_tr_num <- as.numeric(y_train_80)
+
+rmse_logito <- function(k_val) {
+  z <- ts(log(y_tr_num / (k_val - y_tr_num)), start = start(y_train_80), frequency = 2)
+  ajuste <- tslm(z ~ t_tr + S1_tr)
+  y_hat <- k_val / (1 + exp(-as.numeric(fitted(ajuste))))
+  sqrt(mean((y_tr_num - y_hat)^2))
+}
+
+grilla_k <- seq(max(y_tr_num) * 1.05, max(y_tr_num) * 2.50, length.out = 200)
+resultados_k <- sapply(grilla_k, rmse_logito)
+k_opt <- grilla_k[which.min(resultados_k)]
+
+y_logito_tr_opt <- ts(log(y_tr_num / (k_opt - y_tr_num)), start = start(y_train_80), frequency = 2)
+mod_logito_80 <- tslm(y_logito_tr_opt ~ t_tr + S1_tr)
+summary(mod_logito_80)
+cat("k óptima (grilla):", round(k_opt, 2), "| RMSE entrenamiento:", round(min(resultados_k), 4), "\n")
+```
+
+### 5.5.2 Verificación de la existencia de la cota
+
+```{r}
+#| label: logito-perfil
+grilla_k_amp <- seq(max(y_tr_num) * 1.05, max(y_tr_num) * 20, length.out = 500)
+rmse_grilla  <- sapply(grilla_k_amp, rmse_logito)
+
+# Límite sin cota superior (k -> infinito): modelo log-lineal con tendencia y estacionalidad
+fit_loglin  <- tslm(y_train_80 ~ t_tr + S1_tr, lambda = 0)
+rmse_loglin <- sqrt(mean((y_tr_num - as.numeric(fitted(fit_loglin)))^2))
+
+# Cota demográfica: razón histórica máxima diplomas/población aplicada al máximo poblacional observado o proyectado
+tasa_grad_hist_max <- max(y_tr_num / as.numeric(x_train_80))
+pob_max_total      <- max(c(as.numeric(x_7626), as.numeric(x_26100)))
+k_dem_ref          <- tasa_grad_hist_max * pob_max_total
+
+cat("Mínimo RMSE en grilla ampliada:", round(min(rmse_grilla), 4), "en k =", round(grilla_k_amp[which.min(rmse_grilla)], 2), "\n")
+cat("RMSE límite log-lineal (sin cota):", round(rmse_loglin, 4), "\n")
+cat("Cota demográfica de referencia (k_dem_ref):", round(k_dem_ref, 2), "\n")
+
+plot(grilla_k_amp, rmse_grilla, type = "l", col = paleta[["azul"]], lwd = 2,
+     xlab = "Capacidad de carga candidata (k)", ylab = "RMSE en entrenamiento (diplomas)",
+     main = "Perfil de ajuste logito: mínimo interior vs. límite log-lineal")
+abline(h = rmse_loglin, col = paleta[["naranja"]], lty = 2, lwd = 1.5)
+abline(v = k_dem_ref, col = paleta[["verde"]], lty = 3, lwd = 1.5)
+legend("topright", legend = c("RMSE logito(k)", "Límite log-lineal (k -> inf)", "Referencia demográfica"),
+       col = paleta[c("azul", "naranja", "verde")], lty = c(1, 2, 3), lwd = 1.5, bty = "n")
+```
+
+La curva del RMSE desciende de forma monótona al aumentar $k$ y se acerca al límite log-lineal ($k \to \infty$) sin un mínimo interior en todo el rango evaluado. En 1980-1 a 2023-1 la serie no muestra desaceleración hacia una asíntota finita, por lo que cualquier optimización libre de $k$ tiende al extremo superior de la grilla. La cota demográfica (`k_dem_ref` = `r fmt(k_dem_ref, 0)`) acota el crecimiento de largo plazo, pero penaliza el ajuste dentro de muestra.
+
+### 5.5.3 Logito dinámico con la cota demográfica
+
+```{r}
+#| label: logito-dinamico
+y_logito_dem_tr <- ts(log(y_tr_num / (k_dem_ref - y_tr_num)), start = start(y_train_80), frequency = 2)
+
+dyn_logito_dem <- Arima(
+  y_logito_dem_tr, order = c(2, 0, 0), seasonal = list(order = c(1, 0, 0), period = 2),
+  xreg = xm(cols_X3, idx_tr)
+)
+dyn_logito_dem
+prueba_t_arima(dyn_logito_dem, "Logito (2,0,0)(1,0,0)[2] + X3")
+
+retro_logito <- function(z) k_dem_ref / (1 + exp(-as.numeric(z)))
+pred_logito_tr   <- retro_logito(fitted(dyn_logito_dem))
+pred_logito_test <- retro_logito(forecast(dyn_logito_dem, xreg = xm(cols_X3, idx_te))$mean)
+```
+
+## 5.6 Cuadro 9: comparación de las regresiones dinámicas
+
+El AICc solo es comparable entre modelos con la misma variable respuesta, la misma transformación y el mismo orden de diferenciación, así que solo sirve para comparar el modelo nuevo en logaritmo con `sarima9` ($D = 1$). El modelo original ($d = D = 0$) y la versión en escala original se comparan por sus supuestos y su error de prueba. El logito usa otra variable respuesta, así que solo se compara con el error fuera de muestra.
+
+```{r}
+#| label: cuadro-8
+dinamicos <- list(
+  dyn1   = list(m = dyn_loglin,          cols = cols_X3,         nombre = "Original: X3, errores (2,0,0)(1,0,0)[2]"),
+  dyn2   = list(m = dyn_loglin2,         cols = cols_dyn2,       nombre = "Nuevo 1: intervenciones, errores (0,0,0)(1,1,1)[2]"),
+  dyn2n  = list(m = dyn_nivel2,          cols = cols_dyn2,       nombre = "Nuevo 1 en escala original")
+)
+
+fc_dinamicos <- lapply(dinamicos, function(d) forecast(d$m, xreg = xm(d$cols, idx_te)))
+
+tabla_dyn <- bind_rows(
+  bind_rows(lapply(names(dinamicos), function(id) {
+    d <- dinamicos[[id]]
+    data.frame(id = id, Modelo = d$nombre, AICc = d$m$aicc, BIC = d$m$bic, t(metricas(fc_dinamicos[[id]])))
+  })),
+  data.frame(
+    id = "logito", Modelo = "Logito con k demográfica: X3, errores (2,0,0)(1,0,0)[2]", AICc = NA, BIC = NA,
+    t(setNames(c(metricas_vec(y_train_80, pred_logito_tr), metricas_vec(y_test, pred_logito_test)),
+               c("RMSE_Train", "MAE_Train", "MAPE_Train", "RMSE_Test", "MAE_Test", "MAPE_Test")))
+  )
+)
+
+cuadro(
+  select(tabla_dyn, -id),
+  caption = "Cuadro 9. UCR: regresiones dinámicas en entrenamiento (1980-1 a 2023-1) y prueba común (2023-2 a 2026-1)",
+  digits = c(0, rep(2, 8)),
+  col.names = c("Modelo", "AICc", "BIC", "RMSE Entr.", "MAE Entr.", "MAPE Entr. (%)",
+                "RMSE Prueba", "MAE Prueba", "MAPE Prueba (%)"),
+  align = c("l", rep("r", 8))
+)
+```
+
+```{r}
+#| label: dyn-diagnostico
+diag_dyn <- bind_rows(
+  diagnosticar(dyn_loglin, "Original: X3"),
+  diagnosticar(dyn_loglin2, "Nuevo 1: intervenciones con errores SARIMA (log)"),
+  diagnosticar(dyn_nivel2, "Nuevo 1 en escala original"),
+  diagnosticar(dyn_logito_dem, "Logito con k demográfica", graficos = FALSE)
+)
+diag_dyn$id <- c("dyn1", "dyn2", "dyn2n", "logito")
+cuadro_diag(select(diag_dyn, -id), "Cuadro 10. Valores p de las pruebas sobre los residuos de las regresiones dinámicas")
+```
+
+```{r}
+#| label: dyn-valores
+v <- function(id, col) tabla_dyn[tabla_dyn$id == id, col]
+dd <- function(id, col) diag_dyn[diag_dyn$id == id, col]
+efecto_virt <- 100 * (exp(coef(dyn_loglin2)[["virtualidad"]]) - 1)
+```
+
+### 5.6.1 Selección del finalista de regresión dinámica
+
+**Regla de selección dentro de la familia** (se aplica también en la comparación final):
+
+1. Residuos sin autocorrelación (Ljung-Box) y con varianza constante: Brown-Forsythe entre decenios y entre la primera y la segunda mitad de la muestra, y sin efectos ARCH ($p > 0{,}05$ en todas).
+2. Coeficientes significativos y con signo coherente, porque el pronóstico de un modelo con regresores depende de que la relación sea estable.
+3. Menor error fuera de muestra (RMSE como criterio principal, y MAE y MAPE como apoyo).
+4. Ante diferencias pequeñas, el modelo más parsimonioso. La normalidad es deseable para la validez de los intervalos.
+
+Resultados:
+
+* **Original (X3):** RMSE de prueba = `r fmt(v("dyn1", "RMSE_Test"))` (MAPE `r fmt(v("dyn1", "MAPE_Test"))` %). La tendencia lineal sobrestima el periodo de prueba. Tampoco cumple la regla 1, porque la varianza de sus residuos baja entre la primera y la segunda mitad de la muestra (Brown-Forsythe por mitades, valor p: `r fmt_p(dd("dyn1", "BF_mitades"))`), ni la regla 2, porque `crisis80` y la población no son significativas.
+* **Nuevo 1 (regresión con intervenciones y errores SARIMA):** en logaritmo, todos los coeficientes son significativos y con signo esperado, y mejora el AICc del SARIMA univariado (`r fmt(dyn_loglin2$aicc)` frente a `r fmt(sarima9_80_000_111$aicc)`). Pero la varianza de sus residuos disminuye entre la primera y la segunda mitad de la muestra (Brown-Forsythe por mitades, valor p: `r fmt_p(dd("dyn2", "BF_mitades"))`), así que no cumple la regla 1.
+* **Nuevo 1 en escala original:** con la misma especificación, los residuos pasan todas las pruebas: Ljung-Box (12), valor p: `r fmt_p(dd("dyn2n", "LB_12"))`; Shapiro-Wilk: `r fmt_p(dd("dyn2n", "Shapiro"))`; Brown-Forsythe por decenios: `r fmt_p(dd("dyn2n", "Brown_Forsythe"))` y por mitades: `r fmt_p(dd("dyn2n", "BF_mitades"))`; ARCH: `r fmt_p(dd("dyn2n", "ARCH"))`. Los coeficientes siguen siendo significativos: la virtualidad restó `r fmt(abs(coef(dyn_nivel2)[["virtualidad"]]), 0)` títulos por semestre. Su RMSE de prueba es `r fmt(v("dyn2n", "RMSE_Test"))`. La población tampoco es significativa en esta escala, lo que sugiere que, en el rango observado, los diplomas dependen más de la capacidad de admisión de la universidad que del tamaño de la cohorte.
+
+* **Logito con cota demográfica:** cumple la regla 1, pero no la 2: la elasticidad de la población es negativa (`r fmt(coef(dyn_logito_dem)[["logx"]], 2)`) y `crisis80` y `sar1` no son significativos. Su RMSE de prueba es `r fmt(v("logito", "RMSE_Test"))`.
+
+**Finalista de regresión dinámica:** regresión con intervenciones y errores $\text{SARIMA}(0,0,0)(1,1,1)_2$, en escala original (`dyn_nivel2`).
+
+# 6. Comparación final y modelo elegido
+
+## 6.1 Cuadro 11: finalistas de cada familia
+
+**Regla final:** solo es elegible un modelo sin autocorrelación ni heterocedasticidad en los residuos; entre los elegibles se elige el de menor RMSE de prueba.
+
+```{r}
+#| label: cuadro-10
+fc_finalistas <- list(
+  "Suavizamiento exponencial"                                              = hw_final_fc,
+  "SARIMA: (0,0,0)(1,1,1)[2] (log)"                                        = forecast(sarima9_80_000_111, h = h_test),
+  "Regresión estática"                                                     = forecast(reg_final, newdata = nuevos_te),
+  "Regresión dinámica: intervenciones con errores SARIMA (escala original)"  = fc_dinamicos$dyn2n
+)
+modelos_finalistas <- list(hw_final_fc, sarima9_80_000_111, reg_final, dyn_nivel2)
+names(fc_finalistas)[1] <- paste0("Suavizamiento exponencial: ", fila_hw_final$Modelo)
+names(fc_finalistas)[3] <- paste0("Regresión estática: ", sub("^M[0-9]: ", "", reg_final_nombre), " (log)")
+
+tabla_final <- bind_rows(lapply(seq_along(fc_finalistas), function(i) {
+  dg <- diagnosticar(modelos_finalistas[[i]], names(fc_finalistas)[i], graficos = FALSE)
+  pv <- function(col) dg[[col]]
+  data.frame(
+    Familia = names(fc_finalistas)[i],
+    t(metricas(fc_finalistas[[i]])[c("RMSE_Test", "MAE_Test", "MAPE_Test")]),
+    Autocor_12 = pv("LB_12"), Shapiro = pv("Shapiro"),
+    BF_decenios = pv("Brown_Forsythe"), BF_mitades = pv("BF_mitades"), ARCH = pv("ARCH"),
+    Elegible = ifelse(cumple_supuestos(dg), "Sí", "No")
+  )
+})) %>%
+  mutate(Rango_RMSE = rank(RMSE_Test))
+
+cuadro(
+  mutate(tabla_final, across(c(Autocor_12, Shapiro, BF_decenios, BF_mitades, ARCH), fmt_p)),
+  caption = "Cuadro 11. UCR: finalistas de cada familia en el conjunto de prueba (2023-2 a 2026-1)",
+  digits = c(0, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0),
+  col.names = c("Familia y modelo", "RMSE", "MAE", "MAPE (%)", "Autocorrelación p (12)", "Shapiro-Wilk p",
+                "Brown-Forsythe p (decenios)", "Brown-Forsythe p (mitades)", "ARCH p", "Elegible", "Rango RMSE"),
+  align = c("l", rep("r", 10))
+) %>%
+  footnote(general = "Autocorrelación: Ljung-Box para suavizamiento y ARIMA; Breusch-Godfrey para la regresión estática. Elegible: sin autocorrelación, con varianza constante (decenios y mitades) y sin efectos ARCH, al 5 %.",
+           general_title = "Nota: ")
+```
+
+```{r}
+#| label: graf-rmse
+etiquetas_cortas <- c("Holt-Winters", "SARIMA", "Regresión estática", "Regresión dinámica")
+df_rmse <- data.frame(Modelo = replace(etiquetas_cortas, 2, "SARIMA*"), RMSE = tabla_final$RMSE_Test) %>%
+  filter(Modelo != "Regresión estática") %>%
+  mutate(Modelo = reorder(Modelo, -RMSE), elegido = Modelo == "Regresión dinámica")
+
+fig_rmse <- ggplot(df_rmse, aes(RMSE, Modelo, fill = elegido)) +
+  geom_col(width = 0.62) +
+  geom_text(aes(label = fmt(RMSE, 1)), hjust = -0.2, size = 4.6, color = paleta_ucr[["gris3"]]) +
+  scale_fill_manual(values = c(`TRUE` = paleta[["naranja"]], `FALSE` = paleta[["gris"]]), guide = "none") +
+  scale_x_continuous(limits = c(0, 130), expand = c(0, 0)) +
+  labs(title = "RMSE en la prueba, 2023-2 a 2026-1", x = "Títulos por semestre", y = NULL,
+       caption = paste0("* SARIMA en logaritmo: residuos heterocedásticos, no elegible.\nLa regresión estática (RMSE ",
+                        fmt(tabla_final$RMSE_Test[3], 1), ") queda fuera de la escala.")) +
+  theme(panel.grid.major.y = element_blank(), axis.text.y = element_text(size = 11, color = paleta_ucr[["gris3"]]))
+fig_rmse
+ggsave("figuras/fig05_rmse_finalistas.png", fig_rmse + tema_presentacion +
+         theme(axis.text.y = element_text(size = 13, color = paleta_ucr[["gris3"]])),
+       width = 6.9, height = 4.9, dpi = 300, bg = "white")
+```
+
+## 6.2 Pronósticos contra los datos de prueba
+
+```{r}
+#| label: graf-pronosticos-prueba
+#| fig-height: 6
+df_pron <- bind_rows(lapply(seq_along(fc_finalistas), function(i) {
+  data.frame(anio = as.numeric(time(y_test)), valor = as.numeric(fc_finalistas[[i]]$mean),
+             Modelo = paste0(etiquetas_cortas[i], " (RMSE = ", fmt(tabla_final$RMSE_Test[i], 1), ")"))
+}))
+df_pron$Modelo <- factor(df_pron$Modelo, levels = unique(df_pron$Modelo))
+df_obs <- data.frame(anio = as.numeric(time(window(y_8026, start = c(2019, 1)))),
+                     valor = as.numeric(window(y_8026, start = c(2019, 1))))
+
+fig_prueba <- ggplot() +
+  annotate("rect", xmin = 2023.5, xmax = 2026, ymin = -Inf, ymax = Inf, alpha = 0.10) +
+  geom_line(data = df_obs, aes(anio, valor), color = "black", linewidth = 0.6) +
+  geom_point(data = df_obs, aes(anio, valor), color = "black", size = 1) +
+  geom_line(data = df_pron, aes(anio, valor), color = paleta[["naranja"]], linewidth = 0.9) +
+  geom_point(data = df_pron, aes(anio, valor), color = paleta[["naranja"]], size = 1.3) +
+  facet_wrap(~ Modelo, ncol = 2) +
+  scale_x_continuous(breaks = 2019:2026) +
+  scale_y_continuous(labels = function(x) format(x, big.mark = " ")) +
+  labs(title = "Pronósticos de los finalistas (naranja) frente a los datos observados (negro)",
+       subtitle = "Área sombreada: conjunto de prueba, 2023-2 a 2026-1", x = "Año", y = "Diplomas otorgados")
+fig_prueba
+ggsave("figuras/fig02_pronosticos_prueba.png", fig_prueba, width = 9, height = 7, dpi = 300, bg = "white")
+```
+
+```{r}
+#| label: valores-finales
+ganador <- tabla_final[4, ]  # regresión dinámica
+hw_fila <- tabla_final[1, ]
+s9_fila <- tabla_final[2, ]
+```
+
+**Modelo elegido: regresión dinámica con intervenciones y errores $\text{SARIMA}(0,0,0)(1,1,1)_2$, en escala original.** Es el finalista elegible con menor error de prueba (RMSE = `r fmt(ganador$RMSE_Test)`, MAE = `r fmt(ganador$MAE_Test)`, MAPE = `r fmt(ganador$MAPE_Test)` %) y el único que cumple todos los supuestos: residuos sin autocorrelación, normales y con varianza constante entre decenios y entre mitades de la muestra. Holt-Winters en escala original también es elegible, pero tiene más error (RMSE = `r fmt(hw_fila$RMSE_Test)`) y sus residuos no son normales. El SARIMA en logaritmo (RMSE = `r fmt(s9_fila$RMSE_Test)`) no es elegible porque la varianza de sus residuos disminuye con el tiempo, y la regresión estática tampoco, por la autocorrelación de sus residuos.
+
+**Escala.** En logaritmo, los modelos de series de tiempo tenían residuos cuya varianza disminuía con el tiempo: la serie se vuelve proporcionalmente más estable a medida que crece. En escala original esa varianza es constante, por eso Holt-Winters y la regresión dinámica se estimaron sin transformación. En el SARIMA, la escala original deja los parámetros sin significancia o los residuos con autocorrelación (Cuadro 7).
+
+La regresión dinámica mejora al SARIMA porque la variable de virtualidad separa la caída temporal de 2020-2021 de la dinámica estacional. El conjunto de prueba tiene solo seis semestres, así que las diferencias pequeñas entre modelos deben leerse con cautela.
+
+## 6.3 Modelo final reestimado con toda la serie (1980-1 a 2026-1)
+
+```{r}
+#| label: modelo-final
+modelo_final <- Arima(
+  y_8026, order = c(0, 0, 0), seasonal = list(order = c(1, 1, 1), period = 2),
+  xreg = xm(cols_dyn2, seq_along(y_8026))
+)
+modelo_final
+coef_final <- prueba_t_arima(modelo_final, "Modelo final (1980-1 a 2026-1)")
+
+cuadro(
+  coef_final[, 1:4],
+  caption = "Cuadro 12. Coeficientes del modelo final estimado con 1980-1 a 2026-1",
+  digits = c(0, 4, 4, 4), col.names = c("Parámetro", "Estimación", "Error estándar", "Estadístico t"),
+  align = c("l", "r", "r", "r")
+)
+
+diag_final <- diagnosticar(modelo_final, "Modelo final (1980-1 a 2026-1)")
+cuadro_diag(diag_final, "Cuadro 13. Valores p de las pruebas sobre los residuos del modelo final")
+```
+
+Ecuación estimada (convención de R: polinomio AR $1 - \Phi_1 B^2$ y MA $1 + \Theta_1 B^2$):
+
+$$
+Y_t = \beta_1 V_t + \sum_{j} \gamma_j A_{j,t} + \eta_t, \qquad (1 - \Phi_1 B^2)(1 - B^2)\,\eta_t = (1 + \Theta_1 B^2)\,\varepsilon_t, \qquad \varepsilon_t \sim N(0, \sigma^2)
+$$
+
+donde $V_t$ es la virtualidad (2020-1 a 2021-2) y $A_{j,t}$ son los pulsos de los valores atípicos (`r paste(periodo_8026[pos_atipicos], collapse = " y ")`), con $\hat\Phi_1$ = `r fmt(coef(modelo_final)[["sar1"]], 3)`, $\hat\Theta_1$ = `r fmt(coef(modelo_final)[["sma1"]], 3)`, $\hat\beta_1$ = `r fmt(coef(modelo_final)[["virtualidad"]], 1)` títulos por semestre y $\hat\sigma^2$ = `r fmt(modelo_final$sigma2, 1)`.
+
+## 6.4 Pronóstico final con intervalos (2026-2 a 2030-2)
+
+Las intervenciones valen cero en el horizonte (no se suponen nuevas interrupciones). Como el modelo está en escala original, el pronóstico puntual ya es la media esperada de diplomas y no requiere corrección por retransformación.
+
+```{r}
+#| label: pronostico-final
+xreg_futuro <- matrix(0, nrow = h_final, ncol = length(cols_dyn2), dimnames = list(NULL, cols_dyn2))
+fc_final <- forecast(modelo_final, xreg = xreg_futuro, level = c(80, 95))
+
+tiempos_futuros <- time(fc_final$mean)
+tabla_pronostico <- data.frame(
+  Periodo  = paste0(floor(tiempos_futuros), "-", round((tiempos_futuros %% 1) * 2) + 1),
+  Pronostico = as.numeric(fc_final$mean),
+  Inf_80 = as.numeric(fc_final$lower[, "80%"]), Sup_80 = as.numeric(fc_final$upper[, "80%"]),
+  Inf_95 = as.numeric(fc_final$lower[, "95%"]), Sup_95 = as.numeric(fc_final$upper[, "95%"])
+)
+
+cuadro(
+  tabla_pronostico,
+  caption = "Cuadro 14. UCR: pronóstico de diplomas otorgados, 2026-2 a 2030-2",
+  digits = c(0, 0, 0, 0, 0, 0),
+  col.names = c("Semestre", "Pronóstico (media)", "Inf. 80 %", "Sup. 80 %", "Inf. 95 %", "Sup. 95 %"),
+  align = c("l", rep("r", 5))
+)
+
+fig_final <- autoplot(fc_final, include = 40) +
+  scale_y_continuous(labels = function(x) format(x, big.mark = " ")) +
+  labs(title = "Pronóstico de diplomas otorgados con intervalos de 80 % y 95 %",
+       subtitle = "Regresión dinámica con intervenciones y errores SARIMA(0,0,0)(1,1,1)[2] (escala original)",
+       x = "Año", y = "Diplomas otorgados")
+fig_final
+ggsave("figuras/fig03_pronostico_final.png", fig_final, width = 8, height = 5, dpi = 200, bg = "white")
+```
+
+# 7. Figura de portada para la presentación
+
+Línea de los títulos anuales sin ejes, con fondo transparente, para la diapositiva de portada.
+
+```{r}
+#| label: graf-portada
+#| fig-height: 3
+anual <- diplomas %>% filter(anio >= 1980, anio <= 2025) %>% group_by(anio) %>% summarise(titulos = sum(diplomas))
+fig_portada <- ggplot(anual, aes(anio, titulos)) +
+  geom_line(color = paleta_ucr[["celeste_ucr"]], linewidth = 1.6) +
+  geom_point(data = anual[c(1, nrow(anual)), ], color = paleta_ucr[["celeste_ucr"]], size = 3) +
+  theme_void()
+fig_portada
+ggsave("figuras/fig00_portada.png", fig_portada, width = 4.2, height = 3.2, dpi = 300, bg = "transparent")
+```
+
+# 8. Software y paquetes
+
+```{r}
+#| label: citas
+paquetes <- c("astsa", "car", "dplyr", "forecast", "ggplot2", "kableExtra", "knitr", "patchwork", "tseries")
+print(citation(), style = "text")
+for (p in paquetes) print(citation(p), style = "text")
+knitr::write_bib(c("base", paquetes), file = "paquetes.bib")  # referencias en BibTeX para el artículo
+
+# write_bib() omite los paquetes cuya descripción no tiene campo URL (por ejemplo, tseries):
+# se agregan con su citation() y la clave R-<paquete> que usa el artículo
+bib_actual <- readLines("paquetes.bib", encoding = "UTF-8")
+faltantes <- paquetes[!sapply(paquetes, function(p) any(grepl(paste0("{R-", p, ","), bib_actual, fixed = TRUE)))]
+for (p in faltantes) {
+  entrada <- as.character(toBibtex(citation(p)[1]))
+  entrada[1] <- sub("{,", paste0("{R-", p, ","), entrada[1], fixed = TRUE)
+  cat(c("", entrada, ""), file = "paquetes.bib", sep = "\n", append = TRUE)
+}
+sessionInfo()
+```
