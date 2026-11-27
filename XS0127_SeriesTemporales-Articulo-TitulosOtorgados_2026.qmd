@@ -1,0 +1,580 @@
+---
+format:
+  pdf:
+    documentclass: article
+    papersize: letter
+    geometry: margin=2.5cm
+    number-sections: true
+    colorlinks: true
+    fig-pos: 'H'
+    tbl-pos: 'H'
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \floatplacement{table}{H}
+        \usepackage[section]{placeins}
+        \usepackage{fvextra}
+        \fvset{breaklines=true, breakanywhere=true}
+execute:
+  echo: false
+  warning: false
+  message: false
+bibliography:
+  - referencias.bib
+  - referencias_articulo.bib
+  - paquetes.bib
+csl: apa.csl
+crossref:
+  fig-title: "Figura"
+  tbl-title: "Cuadro"
+  fig-prefix: "Figura"
+  tbl-prefix: "Cuadro"
+  eq-prefix: "ecuación"
+  sec-prefix: "sección"
+editor: visual
+editor_options:
+  chunk_output_type: console
+---
+
+```{r}
+#| label: analisis
+#| include: false
+# El artículo no repite el análisis: ejecuta el código reproducible TF_Codigo.qmd (que debe estar
+# en la misma carpeta, junto con los dos CSV) y usa sus objetos para los cuadros y figuras.
+rscript <- file.path(R.home("bin"), "Rscript")
+if (!file.exists("TF_Codigo.R") || file.mtime("TF_Codigo.R") < file.mtime("TF_Codigo.qmd")) {
+  system2(rscript, c("-e", shQuote(
+    "knitr::purl('TF_Codigo.qmd', output = 'TF_Codigo.R', quiet = TRUE, documentation = 0)"
+  )))
+}
+# Los gráficos que el código dibuja mientras corre (correlogramas, diagnósticos) se envían a un
+# dispositivo nulo: el artículo solo muestra las figuras que llama de forma explícita.
+grDevices::pdf(NULL, width = 10, height = 8)
+source("TF_Codigo.R", local = knitr::knit_global(), encoding = "UTF-8")
+invisible(grDevices::dev.off())
+```
+
+```{r}
+#| label: auxiliares-articulo
+#| include: false
+# En el texto, los miles se separan con un espacio que no se parte entre líneas
+fmt <- function(x, d = 2) formatC(x, format = "f", digits = d, big.mark = "\u00a0", decimal.mark = ",")
+
+# Número con coma decimal dentro de expresiones matemáticas
+fmt_m <- function(x, d = 2) gsub("\u00a0", "\\,", gsub(",", "{,}", fmt(x, d), fixed = TRUE), fixed = TRUE)
+
+# Cuadro con el formato del artículo
+tabla_pdf <- function(df, col.names, align, digits = 2, ancho1 = NULL, anchos = NULL, nota = NULL) {
+  k <- kable(df, format = "latex", longtable = FALSE, col.names = col.names, align = align, digits = digits,
+             booktabs = TRUE, linesep = "", format.args = list(big.mark = " ", decimal.mark = ",")) %>%
+    kable_styling(latex_options = c("scale_down", "hold_position"), font_size = 9)
+  if (!is.null(ancho1)) k <- column_spec(k, 1, width = ancho1)
+  # Anchos fijos (cm) para que los encabezados largos se partan en varias líneas
+  if (!is.null(anchos)) for (j in seq_along(anchos)) k <- column_spec(k, j, width = paste0(anchos[j], "cm"))
+  if (!is.null(nota)) k <- footnote(k, general = nota, general_title = "Nota: ", threeparttable = TRUE)
+  k
+}
+
+# Significancia de todos los coeficientes de un modelo Arima (prueba t del curso, 5 %)
+todos_signif <- function(m) {
+  tv <- abs(coef(m) / sqrt(diag(m$var.coef)))
+  all(tv > qt(0.975, length(residuals(m)) - length(coef(m))))
+}
+t_coef <- function(m, nombre) abs(coef(m)[[nombre]] / sqrt(diag(m$var.coef))[[nombre]])
+
+# Motivo por el que un modelo no cumple la regla de validez
+motivo <- function(d) {
+  m <- c(if (d$LB_12 <= 0.05) "autocorrelación",
+         if (d$Brown_Forsythe <= 0.05 || d$BF_mitades <= 0.05) "varianza no constante",
+         if (d$ARCH <= 0.05) "efectos ARCH")
+  if (length(m) == 0) "Cumple" else paste("No:", paste(m, collapse = ", "))
+}
+
+# Valores descriptivos citados en el texto
+anuales  <- tapply(as.numeric(y_8026), floor(time(y_8026)), sum)
+sem1     <- as.numeric(y_8026)[cycle(y_8026) == 1]
+sem2     <- as.numeric(y_8026)[cycle(y_8026) == 2]
+anio_s2  <- floor(time(y_8026))[cycle(y_8026) == 2]
+razon_s  <- mean(sem1[floor(time(y_8026))[cycle(y_8026) == 1] %in% 2010:2025] / sem2[anio_s2 %in% 2010:2025])
+pob_max  <- max(x_7626); t_pob_max <- time(x_7626)[which.max(x_7626)]
+pob_2026 <- as.numeric(window(x_7626, start = c(2026, 1)))
+pob_2040 <- as.numeric(window(x_26100, start = c(2040, 1), end = c(2040, 1)))
+pob_2050 <- as.numeric(window(x_26100, start = c(2050, 1), end = c(2050, 1)))
+per      <- function(tt) paste0(floor(tt), "-", round((tt %% 1) * 2) + 1)
+
+# Diferencia media entre el I y el II semestre del mismo año, por decenio, en nivel y en logaritmo
+s1_76  <- as.numeric(y_7626)[cycle(y_7626) == 1]
+s2_76  <- as.numeric(y_7626)[cycle(y_7626) == 2]
+s1_76  <- s1_76[seq_along(s2_76)]
+dec_76 <- cut(floor(time(y_7626))[cycle(y_7626) == 2], c(1975, 1979, 1989, 1999, 2009, 2019, 2026),
+              labels = c("1976-1979", "1980-1989", "1990-1999", "2000-2009", "2010-2019", "2020-2026"))
+amp_niv <- tapply(s1_76 - s2_76, dec_76, mean)
+amp_log <- tapply(log(s1_76) - log(s2_76), dec_76, mean)
+
+# Correlación cruzada entre las dos series con diferencia estacional (entrenamiento), en semestres
+ccf_d2   <- ccf(diff(logy_train_80, 2), diff(logx_train_80, 2), lag.max = 12, plot = FALSE)
+ccf_max  <- max(abs(ccf_d2$acf))
+ccf_band <- 2 / sqrt(length(diff(logy_train_80, 2)))
+
+# Pronóstico anual (I + II semestre) para los años completos del horizonte
+anual_fc <- tapply(as.numeric(fc_final$mean), floor(time(fc_final$mean)), sum)
+anual_fc <- anual_fc[names(anual_fc) %in% as.character(2027:2030)]
+
+# Coma decimal en los ejes de las figuras del artículo
+options(OutDec = ",")
+
+# Valores del modelo elegido
+fin  <- tabla_final[4, ]
+hwf  <- tabla_final[1, ]
+s9f  <- tabla_final[2, ]
+regf <- tabla_final[3, ]
+```
+
+\begin{center}
+\Large \textbf{Pronóstico de graduaciones como insumo para la planificación académica institucional en la Universidad de Costa Rica}
+\end{center}
+\vspace{0.5cm}
+\begin{center}
+Isaac Barrantes Ramírez\footnote{Estudiante de la Escuela de Estadística de la Universidad de Costa Rica. Correo electrónico: \url{isaac.barrantesramirez@ucr.ac.cr}} \quad y \quad Andrea Collado Chaves\footnote{Estudiante de la Escuela de Estadística de la Universidad de Costa Rica. Master of Arts en Economía de la Universidad del Sur de la Florida (USF), Máster en Estadística con énfasis en Salud y Población y Licenciada en Economía de la Universidad de Costa Rica (UCR). Actualmente ocupa la subjefatura de la Oficina de Planificación Universitaria (OPLAU) de la UCR. Correo electrónico: \url{andrea.collado@ucr.ac.cr}}
+\end{center}
+\begin{center}
+\textbf{Resumen}
+\end{center}
+
+La Oficina de Planificación Universitaria (OPLAU) debe proyectar con un año de anticipación las metas del Plan Operativo Anual Institucional (PAOI) de la Universidad de Costa Rica, entre ellas las asociadas a los títulos otorgados. Este artículo compara modelos de pronóstico para la serie semestral del total de títulos otorgados entre 1980 y 2026 y elige uno con evidencia propia. Se evaluaron cuatro familias, suavizamiento exponencial, SARIMA, regresión y regresión dinámica, en logaritmo y en escala original, con un conjunto de prueba común de seis semestres (2023-2 a 2026-1). Dentro de cada familia se eligió un finalista y la elección final exigió residuos sin autocorrelación, con varianza constante y sin efectos ARCH, coeficientes significativos y el menor error de prueba. El modelo elegido es una regresión dinámica en escala original con errores SARIMA(0,0,0)(1,1,1)~2~, una variable de intervención para la virtualidad de 2020 y 2021 y dos valores atípicos. Su RMSE de prueba fue de `r fmt(fin$RMSE_Test, 1)` títulos por semestre (MAPE de `r fmt(fin$MAPE_Test)` %), frente a `r fmt(hwf$RMSE_Test, 1)` del Holt-Winters amortiguado y `r fmt(s9f$RMSE_Test, 1)` del SARIMA univariado, que no cumplió el supuesto de varianza constante. La virtualidad redujo los títulos en `r fmt(abs(coef(modelo_final)[["virtualidad"]]), 0)` por semestre. La población de 17 a 24 años no resultó significativa. Para 2027 a 2030 se esperan alrededor de `r fmt(mean(anual_fc), 0)` títulos por año, con intervalos de predicción que se amplían con el horizonte.
+
+**Palabras clave:** pronóstico, títulos otorgados, regresión dinámica, análisis de intervención, planificación universitaria.
+
+# Introducción
+
+La Oficina de Planificación Universitaria (OPLAU) coordina la planificación institucional, la presupuestación plurianual y la evaluación de planes [@ucr1984estatuto; @ucr2017reglamento]. Anualmente, la OPLAU articula el plan operativo y el presupuesto ordinario, los cuales se envían a la Contraloría General de la República (CGR) y a la Secretaría Técnica de la Autoridad Presupuestaria (STAP) del Ministerio de Hacienda, con fecha límite el 30 de setiembre de cada año, para garantizar que los fondos provenientes del presupuesto nacional lleguen a tiempo al inicio del año siguiente.
+
+El Plan Operativo Anual Institucional (PAOI) de la Universidad de Costa Rica (UCR) fundamenta la planificación en la Gestión para Resultados (GpR). Este modelo asocia el presupuesto con los resultados esperados y direcciona la creación de valor público[^1]. La metodología requiere la cuantificación de los bienes y servicios entregados a las poblaciones beneficiarias [@oplau2024].
+
+[^1]: El valor público demuestra la capacidad del Estado para dar respuesta a problemas relevantes de la población, ofreciendo bienes y servicios eficientes, de calidad e inclusivos [@mideplan2017].
+
+Todos los años, la OPLAU integra la información que proviene de las unidades ejecutoras (escuelas, decanatos, centros e institutos, entre otras), los resultados de la negociación del Fondo Especial para la Educación Superior (FEES) y su redistribución en el CONARE, para calcular el presupuesto ordinario. Con esta información se asocia el presupuesto con las metas y se estima cuánto cuesta alcanzar lo planeado en la operativa anual. Los documentos resultantes se someten a la aprobación del Consejo Universitario (CU), la CGR y la STAP del Ministerio de Hacienda.
+
+## Contexto de la serie y uso del pronóstico
+
+El PAOI 2027 consta de 20 productos, 86 unidades de medida y 73 indicadores [@oplau2024]. Entre los productos que distinguen la principal actividad de la UCR se encuentra la *Formación académica y profesional de pregrado, grado y posgrado*, al que la Universidad destina la mayor parte de su presupuesto. De las 86 unidades de medida, la OPLAU se encarga de reportar 12 y debe calcular 24 de los 73 indicadores. Cada una de estas métricas debe reportar la línea de base y proyecciones para los siguientes cuatro años. Como el plan y el presupuesto se formulan un año antes de ejecutarse, las metas deben pronosticarse con el menor margen de error posible, porque a partir de los valores reportados se hace la evaluación física y financiera.
+
+El anteproyecto de este trabajo analizó la serie de títulos otorgados con cuatro periodicidades (semestral, cuatrimestral, trimestral y mensual) y cuatro series de pregrado y grado según sede y tipo de carrera (STEM y no STEM). Ese análisis mostró que la periodicidad semestral es la más estable, la que mejor coincide con los ciclos lectivos y la que se usa en el PAOI. Por eso este artículo se centra en la **serie semestral del total de títulos otorgados** (pregrado, grado y posgrado); el modelo multivariado de las series por sede y tipo de carrera queda como trabajo posterior.
+
+## Modelos considerados
+
+La serie tiene tendencia creciente, una estacionalidad semestral marcada y varianza que aumenta con el nivel. Para series con estas características, el curso de Series de Tiempo estudia cuatro familias de modelos [@chouchen2024]: el suavizamiento exponencial, que actualiza nivel, pendiente y estacionalidad con promedios ponderados; los modelos SARIMA, que describen la dependencia entre semestres homólogos después de diferenciar la serie; la regresión con tendencia, variables estacionales y variables exógenas; y la regresión dinámica, que combina la regresión con errores ARIMA y permite incorporar variables de intervención para episodios como la pandemia de COVID-19. Las cuatro familias se comparan aquí con las mismas reglas.
+
+## Objetivos
+
+**Objetivo general.** Seleccionar, con evidencia propia, el modelo que mejor pronostica la serie semestral de títulos otorgados por la UCR, como insumo para las metas del PAOI.
+
+**Objetivos específicos.**
+
+1.  Elegir un finalista dentro de cada familia de modelos: suavizamiento exponencial, SARIMA, regresión y regresión dinámica.
+2.  Comparar los finalistas en un conjunto de prueba común según su error de pronóstico y la validez de sus supuestos.
+3.  Pronosticar los títulos otorgados de 2026-2 a 2030-2 con intervalos de predicción para el modelo elegido.
+
+# Metodología
+
+Esta sección describe los datos y su calidad, el análisis exploratorio que orientó la modelación, la ecuación de cada finalista y las reglas de comparación, de acuerdo con los lineamientos del curso [@torres2026].
+
+## Datos y su calidad
+
+Los datos se toman del Sistema de Información Institucional de la UCR (SI-UCR), creado y gestionado por la OPLAU desde 2010 para recopilar, analizar y centralizar información de múltiples dependencias que fundamenta la toma de decisiones, la planificación y la rendición de cuentas [@semanariouniversidad2023; @oplau2010siucr]. El SI-UCR se nutre de los registros de la Oficina de Registro e Información (ORI), la Oficina de Becas y Atención Socioeconómica (OBAS), la Oficina de Administración Financiera (OAF) y otras dependencias [@oplau2021].
+
+El sistema opera sobre cortes transversales de los registros administrativos: muestra la realidad al momento de la extracción y no se modifica ante cambios posteriores en la fuente primaria. El cubo de graduados registra la fecha de juramentación, cuyo primer registro es del 7 de marzo de 1941. La mayor concentración de títulos coincide con los actos oficiales de graduación del calendario universitario, sobre todo en los primeros meses de cada año [@ucr_ori_graduaciones]. La serie semestral agrega los títulos por semestre calendario. Para este trabajo se usó el periodo de 1976-1 a 2026-1 (`r length(y_7626)` semestres), que incluye el primer semestre de 2026.
+
+La covariable corresponde a la población de 17 a 24 años, como indicador de la presión de demanda sobre la educación superior, los datos semestrales se calcularon usando la tasa de crecimiento interanual de 1976-1 a 2026-1 y proyectados de 2026-2 a 2100-1 [@inec2024cuadro3].
+
+Tres aspectos de calidad condicionaron la modelación:
+
+-   **Cambio en el patrón estacional antes de 1980.** En 1976 y 1977 el II semestre otorgó más títulos que el I, al revés de lo que ocurre en el resto de la serie. Por eso los modelos se estimaron desde 1980-1. Solo en el suavizamiento exponencial se comparó además una ventana desde 1976-1.
+-   **Interrupción por la pandemia.** La UCR suspendió la docencia presencial en 2020 y la retomó en el I ciclo lectivo de 2022 [@ucr2021circularR69]. En 2020 y 2021 se reprogramaron los actos de graduación, por lo que esos semestres requieren una variable de intervención.
+-   **Valores atípicos.** Los semestres 1992-1 y 2004-2 registran muchos menos títulos que los semestres homólogos cercanos. Su tratamiento se explica en la @sec-reglas.
+
+## Análisis exploratorio
+
+El @tbl-descriptiva muestra que la media semestral de títulos pasó de `r fmt(cuadro_1$Media[2], 0)` en la década de 1980 a `r fmt(cuadro_1$Media[6], 0)` en 2020-2026, y que la desviación estándar creció en proporción similar. La varianza aumenta con el nivel, lo que sugiere una transformación logarítmica. Por eso cada familia se estimó en logaritmo y en escala original, y se conservó la escala en la que los residuos tuvieron varianza constante.
+
+```{r}
+#| label: tbl-descriptiva
+#| tbl-cap: "UCR. Estadística descriptiva de los títulos otorgados por semestre, por decenio y por partición, 1976-1 a 2026-1"
+tabla_pdf(
+  cuadro_1, digits = c(0, 0, 0, 0, 0, 0, 0),
+  col.names = c("Periodo", "n", "Total", "Mínimo", "Máximo", "Media", "Desv. est."),
+  align = c("l", rep("r", 6))
+) %>%
+  row_spec(nrow(cuadro_1) - 4, hline_after = TRUE)
+```
+
+La @fig-niveles compara la serie en escala original y en logaritmo junto con la covariable. La diferencia entre el I y el II semestre crece con el nivel en ambas escalas: en promedio pasó de `r fmt(amp_niv[["1980-1989"]], 0)` títulos en 1980-1989 a `r fmt(amp_niv[["2020-2026"]], 0)` en 2020-2026, y en logaritmo, de `r fmt(amp_log[["1980-1989"]])` a `r fmt(amp_log[["2020-2026"]])`. Como el logaritmo no estabiliza por completo el patrón estacional, la figura no basta para elegir la escala; la decisión se tomó con las pruebas de varianza de los residuos de cada modelo.
+
+```{r}
+#| label: fig-niveles
+#| fig-cap: "Títulos otorgados en escala original y en logaritmo, 1976-1 a 2026-1, y población de 17 a 24 años observada (1976-1 a 2026-1) y proyectada (2026-2 a 2050-2). La línea discontinua marca el inicio del entrenamiento (1980-1)"
+#| fig-width: 7.5
+#| fig-height: 2.6
+corte_1980 <- geom_vline(xintercept = 1980, linetype = "dashed", color = paleta_ucr[["gris2"]], linewidth = 0.5)
+estilo_p <- theme(plot.title = element_text(size = 9, face = "bold"), axis.title = element_text(size = 8))
+df_pob <- bind_rows(
+  data.frame(anio = as.numeric(time(x_7626)), pob = as.numeric(x_7626) / 1000, tipo = "Observada"),
+  data.frame(anio = as.numeric(time(x_26100)), pob = as.numeric(x_26100) / 1000, tipo = "Proyectada")
+) %>% filter(anio < 2051)
+(autoplot(y_7626, color = paleta[["azul"]]) + corte_1980 +
+   scale_y_continuous(labels = function(x) format(x, big.mark = " ")) +
+   labs(title = "Títulos (escala original)", x = NULL, y = NULL) + estilo_p) +
+  (autoplot(log(y_7626), color = paleta[["azul"]]) + corte_1980 +
+     labs(title = "ln(títulos)", x = NULL, y = NULL) + estilo_p) +
+  (ggplot(df_pob, aes(anio, pob, linetype = tipo)) + geom_line(color = paleta[["naranja"]], linewidth = 0.7) +
+     annotate("text", x = c(1993, 2038), y = c(min(df_pob$pob) + 15, max(df_pob$pob[df_pob$anio > 2035]) + 40),
+              label = c("Observada", "Proyectada"), size = 2.6, color = paleta_ucr[["gris3"]]) +
+     scale_linetype_manual(values = c(Observada = "solid", Proyectada = "dashed"), guide = "none") +
+     labs(title = "Población 17-24 años (miles)", x = NULL, y = NULL) + estilo_p)
+```
+
+La @fig-serie separa los dos semestres. El I semestre concentra los actos de graduación y otorga en promedio `r fmt(razon_s, 1)` veces los títulos del II semestre (2010–2025). La serie creció de forma sostenida hasta 2022: los títulos anuales pasaron de `r fmt(anuales[["1980"]], 0)` en 1980 a `r fmt(anuales[["2022"]], 0)` en 2022. Desde entonces se estancaron, con `r fmt(anuales[["2023"]], 0)`, `r fmt(anuales[["2024"]], 0)` y `r fmt(anuales[["2025"]], 0)` títulos en 2023, 2024 y 2025. En 2020 se observa la caída asociada a la virtualidad. Por su parte, la población de 17 a 24 años alcanzó su máximo en `r per(t_pob_max)` (`r fmt(pob_max, 0)` personas), bajó a `r fmt(pob_2026, 0)` en 2026-1 y, según la proyección, llegaría a `r fmt(pob_2040, 0)` en 2040-1 y a `r fmt(pob_2050, 0)` en 2050-1.
+
+```{r}
+#| label: fig-serie
+#| fig-cap: "UCR. Títulos otorgados por semestre, 1980-1 a 2026-1. El área sombreada corresponde al conjunto de prueba (2023-2 a 2026-1)"
+#| fig-width: 7
+#| fig-height: 3.6
+fig_semestres + labs(title = NULL)
+```
+
+La @fig-acf resume la identificación de la dependencia temporal. La función de autocorrelación (ACF) del logaritmo decae lentamente en los rezagos pares, señal de una raíz unitaria estacional. Después de la diferencia estacional, $(1-B^2)\ln Y_t$, la ACF y la autocorrelación parcial (PACF) solo muestran valores significativos aislados en los rezagos pares. Las pruebas formales coinciden: la prueba de Dickey-Fuller aumentada rechaza la raíz unitaria en la serie con diferencia estacional, `nsdiffs()` indica `r nsdiffs(logy_train_80)` diferencia estacional y, una vez aplicada, `ndiffs()` indica `r ndiffs(d2_logy_80)` diferencias ordinarias. Esto orientó la búsqueda de modelos con $D = 1$ y $d = 0$ y la exclusión de una tendencia lineal determinística en los modelos con diferencia estacional. Además, la correlación cruzada entre los logaritmos de los títulos y de la población, ambos con diferencia estacional, no superó las bandas de $\pm 2/\sqrt{n}$ (`r fmt(ccf_band, 3)`) en ningún rezago entre $-12$ y $12$ semestres (máximo $|r|$ = `r fmt(ccf_max, 3)`); por eso la población se probó sin rezagos.
+
+```{r}
+#| label: fig-acf
+#| fig-cap: "ACF del logaritmo de los títulos otorgados y ACF y PACF de su diferencia estacional, entrenamiento 1980-1 a 2023-1"
+#| fig-width: 7.5
+#| fig-height: 2.6
+estilo_acf <- list(theme(plot.title = element_text(size = 9, face = "bold")), labs(x = "Rezago", y = NULL))
+(ggAcf(logy_train_80, lag.max = 24) + ggtitle("ACF de ln(Y)") + estilo_acf) +
+  (ggAcf(d2_logy_80, lag.max = 24) + ggtitle(expression(bold("ACF de ") * bold((1 - B^2) ~ ln(Y)))) + estilo_acf) +
+  (ggPacf(d2_logy_80, lag.max = 24) + ggtitle(expression(bold("PACF de ") * bold((1 - B^2) ~ ln(Y)))) + estilo_acf)
+```
+
+La serie se dividió en un conjunto de entrenamiento, de 1980-1 a 2023-1 (`r length(y_train_80)` semestres), y un conjunto de prueba común para todos los modelos, de 2023-2 a 2026-1 (`r length(y_test)` semestres, es decir, tres años).
+
+## Modelos finalistas {#sec-modelos}
+
+Dentro de cada familia se probaron varias especificaciones; la elección de cada finalista se justifica en la @sec-resultados. A continuación se presenta la ecuación de cada finalista y cómo funciona.
+
+**Suavizamiento exponencial: Holt-Winters aditivo amortiguado, en escala original.** El método actualiza en cada semestre un nivel $\ell_t$, una pendiente $b_t$ y un componente estacional $s_t$ con periodo $m = 2$ [@chouchen2024]:
+
+$$
+\begin{aligned}
+\ell_t &= \alpha\,(Y_t - s_{t-m}) + (1-\alpha)(\ell_{t-1} + \phi\, b_{t-1}) \\
+b_t &= \beta\,(\ell_t - \ell_{t-1}) + (1-\beta)\,\phi\, b_{t-1} \\
+s_t &= \gamma\,(Y_t - \ell_{t-1} - \phi\, b_{t-1}) + (1-\gamma)\, s_{t-m} \\
+\hat{Y}_{t+h \mid t} &= \ell_t + (\phi + \phi^2 + \dots + \phi^h)\, b_t + s_{t+h-m(k+1)}, \qquad k = \lfloor (h-1)/m \rfloor
+\end{aligned}
+$$ {#eq-hw}
+
+Los parámetros $\alpha$, $\beta$ y $\gamma$ controlan cuánto peso recibe la información reciente, y $\phi \in (0, 1)$ amortigua la pendiente: a medida que crece el horizonte, el pronóstico deja de crecer y se estabiliza. Supone que los errores son independientes y con varianza constante; la estacionalidad aditiva supone que la diferencia entre semestres no depende del nivel.
+
+**SARIMA**$(0,0,0)(1,1,1)_2$ en logaritmo. Con $B$ el operador de rezago ($B^2 Y_t = Y_{t-2}$):
+
+$$
+(1 - \Phi_1 B^2)(1 - B^2)\ln Y_t = (1 + \Theta_1 B^2)\,\varepsilon_t, \qquad \varepsilon_t \sim \text{RB}(0, \sigma^2)
+$$ {#eq-sarima}
+
+El modelo trabaja con el cambio interanual del logaritmo, $(1-B^2)\ln Y_t$, es decir, compara cada semestre con el mismo semestre del año anterior. El término autorregresivo estacional ($\Phi_1$) y el de promedio móvil estacional ($\Theta_1$) describen cómo ese cambio depende de los cambios y errores del año anterior. Supone que la serie diferenciada es estacionaria, que el modelo es invertible ($|\Phi_1| < 1$, $|\Theta_1| < 1$) y que los errores son ruido blanco (RB) [@chouchen2024].
+
+**Regresión estática: tendencia, semestre, población e intervención, en logaritmo.**
+
+$$
+\ln Y_t = \beta_0 + \beta_1 t + \beta_2 S_{1t} + \beta_3 \ln X_t + \beta_4 V_t + \varepsilon_t, \qquad \varepsilon_t \sim N(0, \sigma^2) \text{ independientes}
+$$ {#eq-regresion}
+
+donde $t$ es la tendencia lineal, $S_{1t}$ vale 1 en el I semestre, $X_t$ es la población de 17 a 24 años y $V_t$ vale 1 en los semestres de virtualidad (2020-1 a 2021-2). Supone que la relación es lineal y que los errores son independientes, normales y con varianza constante [@chouchen2024].
+
+**Regresión dinámica: intervenciones con errores SARIMA, en escala original.**
+
+$$
+Y_t = \beta_1 V_t + \gamma_1 A_{1,t} + \gamma_2 A_{2,t} + \eta_t, \qquad (1 - \Phi_1 B^2)(1 - B^2)\,\eta_t = (1 + \Theta_1 B^2)\,\varepsilon_t, \qquad \varepsilon_t \sim \text{RB}(0, \sigma^2)
+$$ {#eq-dinamica}
+
+La regresión explica los títulos con la variable de virtualidad $V_t$ y con dos variables pulso, $A_{1,t}$ y $A_{2,t}$, que valen 1 en los semestres atípicos (1992-1 y 2004-2) y 0 en el resto. A diferencia de la regresión estática, el error de la regresión, $\eta_t$, puede estar autocorrelacionado: su dinámica se describe con un SARIMA$(0,0,0)(1,1,1)_2$. La diferencia estacional reemplaza la tendencia determinística por una tendencia estocástica, con lo que el modelo no supone que el crecimiento pasado continúa. El coeficiente $\beta_1$ mide en cuántos títulos por semestre cambió la serie durante la virtualidad. Supone que las innovaciones $\varepsilon_t$ son ruido blanco y que el efecto de las intervenciones es inmediato y se limita a los semestres marcados [@chouchen2024].
+
+## Reglas de comparación {#sec-reglas}
+
+**Métricas de error.** Para cada modelo se calcularon, en el entrenamiento y en la prueba, la raíz del error cuadrático medio (RMSE), el error absoluto medio (MAE) y el error porcentual absoluto medio (MAPE), con $e_t = Y_t - \hat Y_t$:
+
+$$
+\text{RMSE} = \sqrt{\frac{1}{n}\sum_{t} e_t^2}, \qquad \text{MAE} = \frac{1}{n}\sum_{t} |e_t|, \qquad \text{MAPE} = \frac{100}{n}\sum_{t} \left|\frac{e_t}{Y_t}\right|
+$$ {#eq-metricas}
+
+Los pronósticos de los modelos en logaritmo se retransformaron a la escala original, de modo que todas las métricas están en títulos por semestre.
+
+**Regla de selección.** La misma regla se aplicó dentro de cada familia y en la comparación final:
+
+1.  **Validez de los residuos:** sin autocorrelación según la prueba de Ljung-Box con 12 rezagos (Breusch-Godfrey en la regresión estática); con varianza constante según la prueba de Brown-Forsythe entre decenios y entre la primera y la segunda mitad de la muestra; y sin efectos ARCH según la prueba de Ljung-Box sobre los residuos al cuadrado. Todas con valor $p > 0{,}05$.
+2.  **Coeficientes** significativos según la prueba $t$ individual y con el signo esperado, porque el pronóstico de un modelo con regresores depende de que la relación sea estable.
+3.  **Menor RMSE en la prueba**, con el MAE y el MAPE como apoyo.
+4.  Ante diferencias pequeñas, el modelo más parsimonioso. La normalidad de los residuos (prueba de Shapiro-Wilk) se consideró deseable para la validez de los intervalos de predicción, pero no obligatoria.
+
+El criterio de información de Akaike corregido (AICc) solo se usó para comparar modelos con la misma variable respuesta, la misma transformación y el mismo orden de diferenciación.
+
+**Valores atípicos.** Se ajustó un modelo auxiliar de regresión con errores $(2,0,0)(1,0,0)_2$, tendencia, semestre, logaritmo de la población y virtualidad. Los semestres con residuo estandarizado mayor que 3 en valor absoluto se trataron como atípicos mediante variables pulso, siguiendo el análisis de intervención del curso [@chouchen2024]. Si los residuos son normales, la probabilidad de superar ese umbral por azar es de 0,27 %, menos de un semestre esperado en el entrenamiento.
+
+**Modelo final.** El modelo elegido se reestimó con toda la serie (1980-1 a 2026-1) para pronosticar de 2026-2 a 2030-2, el horizonte que cubre los años 2027 a 2030 del PAOI. En el horizonte, las variables de intervención valen cero, es decir, no se suponen nuevas interrupciones.
+
+## Software y paquetes
+
+El procesamiento y la limpieza de los datos se realizaron en Microsoft Excel. El análisis se hizo en R versión 4.5.2 [@rcoreteam2025] dentro de RStudio [@rstudio2026], con el sistema de publicación Quarto y el motor LaTeX TinyTeX; el repositorio con el código completo se indica en el @sec-anexo. Se usaron los paquetes `forecast` para el suavizamiento exponencial, los modelos SARIMA, la regresión y los pronósticos [@R-forecast; @forecast2008]; `astsa` para los correlogramas [@R-astsa]; `tseries` para la prueba de Dickey-Fuller aumentada [@R-tseries]; `car` para la prueba de Brown-Forsythe [@R-car; @car2019]; `dplyr` para el manejo de datos [@R-dplyr]; `ggplot2` y `patchwork` para las figuras [@R-ggplot2; @ggplot22016; @R-patchwork]; y `knitr` y `kableExtra` para los cuadros [@R-knitr; @knitr2015; @R-kableExtra]. Las referencias de los paquetes se obtuvieron con la función `citation()`.
+
+La programación, la depuración del código y el apoyo en la edición del manuscrito fueron asistidos por los modelos de inteligencia artificial Gemini Flash Avanzado [@google2026gemini] y Claude [@anthropic2026claude]. Los autores revisaron los resultados y son responsables de las decisiones de modelación.
+
+# Resultados {#sec-resultados}
+
+## Selección dentro de cada familia
+
+### Suavizamiento exponencial
+
+Se ajustaron siete especificaciones de Holt-Winters en dos ventanas de entrenamiento (desde 1976-1 y desde 1980-1): multiplicativa en escala original, aditiva en logaritmo con y sin corrección del sesgo de retransformación, y aditiva en escala original, cada una con y sin amortiguamiento. El @tbl-hw muestra que las versiones aditivas amortiguadas tienen el menor error de prueba en ambas ventanas; por eso se evaluaron sus supuestos. Las demás tienen más error que el finalista, de modo que no podían ganar aunque fueran válidas.
+
+```{r}
+#| label: tbl-hw
+#| tbl-cap: "UCR. Modelos Holt-Winters: error de prueba (2023-2 a 2026-1) y validez de los residuos"
+tab_hw_art <- tabla_hw %>%
+  left_join(diag_hw %>% mutate(Supuestos = sapply(seq_len(n()), function(i) motivo(diag_hw[i, ]))) %>%
+              select(id, Supuestos, BF_mitades), by = "id") %>%
+  transmute(Ventana = substr(Ventana, 1, 6), Modelo, RMSE_Test, MAPE_Test,
+            BF_mitades = fmt_p(BF_mitades),
+            Supuestos = ifelse(is.na(Supuestos), "No evaluado", Supuestos))
+tabla_pdf(
+  tab_hw_art, digits = c(0, 0, 2, 2, 0, 0),
+  col.names = c("Desde", "Especificación", "RMSE", "MAPE (%)", "Brown-Forsythe p (mitades)", "Supuestos"),
+  align = c("l", "l", "r", "r", "r", "l"), anchos = c(1.2, 6.4, 1.3, 1.4, 2.2, 4)
+) %>%
+  row_spec(which(tabla_hw$id == fila_hw_final$id), bold = TRUE)
+```
+
+En logaritmo, la varianza de los residuos disminuye entre la primera y la segunda mitad de la muestra (Brown-Forsythe por mitades, valor $p$ = `r fmt_p(diag_hw$BF_mitades[diag_hw$id == "hw4_80"])` desde 1980): la serie se vuelve proporcionalmente más estable a medida que crece y el logaritmo corrige de más. El modelo con menor error, el aditivo amortiguado en escala original desde 1976 (RMSE = `r fmt(mejor_hw$RMSE_Test)`), tampoco es válido: tiene varianza distinta entre decenios y efectos ARCH, porque incluye los años 1976 y 1977, con el patrón semestral invertido. El finalista es el **Holt-Winters aditivo amortiguado en escala original desde 1980** (@eq-hw), con $\hat\alpha$ = `r fmt(hw_final_fc$model$par[["alpha"]], 3)`, $\hat\beta$ = `r fmt(hw_final_fc$model$par[["beta"]], 4)`, $\hat\gamma$ = `r fmt(hw_final_fc$model$par[["gamma"]], 4)` y $\hat\phi$ = `r fmt(hw_final_fc$model$par[["phi"]], 3)`. Cumple la regla de validez, pero sus residuos no son normales (Shapiro-Wilk, valor $p$ = `r fmt_p(diag_hw_final$Shapiro)`).
+
+### SARIMA
+
+A partir de los correlogramas de la @fig-acf se estimaron cinco modelos iniciales en logaritmo: tres con $d = 0, D = 1$ y dos con doble diferencia ($d = 1, D = 1$) como contraste. Los de doble diferencia empeoraron mucho el error de prueba, lo que confirma que la diferencia ordinaria sobrediferencia la serie. Los tres restantes dejaron autocorrelación en los residuos, así que se probaron cuatro especificaciones estacionales puras, la última como reducción de la anterior porque el segundo término autorregresivo estacional no fue significativo (@tbl-sarima).
+
+```{r}
+#| label: diag-sarima-todos
+#| include: false
+sarima_todos <- c(sarima_iniciales, sarima_nuevos)
+diag_sarima_todos <- bind_rows(lapply(sarima_todos, function(m) diagnosticar(m, etiqueta_arima(m), graficos = FALSE)))
+tab_sarima_art <- tabla_sarima_ampliada %>%
+  transmute(Modelo, AICc, RMSE_Test, MAPE_Test,
+            LB_12 = fmt_p(diag_sarima_todos$LB_12), BF_mitades = fmt_p(diag_sarima_todos$BF_mitades),
+            Signif = ifelse(sapply(sarima_todos, todos_signif), "Sí", "No"))
+```
+
+```{r}
+#| label: tbl-sarima
+#| tbl-cap: "UCR. Modelos SARIMA en logaritmo, entrenamiento 1980-1 a 2023-1: AICc, error de prueba y supuestos"
+tabla_pdf(
+  tab_sarima_art, digits = c(0, 2, 2, 2, 0, 0, 0),
+  col.names = c("Especificación", "AICc", "RMSE", "MAPE (%)", "Ljung-Box p (12)", "Brown-Forsythe p (mitades)",
+                "Coeficientes significativos"),
+  align = c("l", rep("r", 6)), anchos = c(3.8, 1.6, 1.4, 1.4, 2.1, 2.6, 2.4),
+  nota = "AICc comparable solo entre modelos con el mismo orden de diferenciación (los dos con d = 1 no lo son con el resto)."
+) %>%
+  row_spec(nrow(tab_sarima_art), bold = TRUE)
+```
+
+El finalista es el **SARIMA**$(0,0,0)(1,1,1)_2$ en logaritmo (@eq-sarima): tiene el menor AICc entre los modelos con $d = 0$, sus dos coeficientes son significativos ($\hat\Phi_1$ = `r fmt(coef(sarima9_80_000_111)[["sar1"]], 3)`, $\hat\Theta_1$ = `r fmt(coef(sarima9_80_000_111)[["sma1"]], 3)`) y sus residuos no muestran autocorrelación (Ljung-Box, valor $p$ = `r fmt_p(diag_s9$LB_12)`). Sin embargo, la varianza de sus residuos disminuye entre mitades de la muestra (valor $p$ = `r fmt_p(diag_s9$BF_mitades)`), por lo que compite como finalista de su familia pero no es elegible como modelo final. Se verificaron dos alternativas. La primera agrega una deriva: mejora el AICc, pero implica un crecimiento sostenido de `r fmt(100 * (exp(2 * coef(sarima9_deriva)[["drift"]]) - 1), 1)` % anual, incoherente con el estancamiento reciente, y eleva el RMSE de prueba a `r fmt(evaluar_sarima(sarima9_deriva)$RMSE_Test, 1)`. La segunda reestima el modelo en escala original y busca otras especificaciones en esa escala: el SARIMA$(0,0,0)(1,1,1)_2$ pierde la significancia de sus coeficientes, y el de menor AICc con coeficientes significativos, `r mejor_nivel$Modelo`, deja autocorrelación en los residuos (valor $p$ = `r fmt_p(mejor_nivel$LB_12)`). De los `r nrow(busqueda_nivel)` modelos de la búsqueda en escala original, ninguno con coeficientes significativos cumplió la regla.
+
+### Regresión
+
+Se estimaron cuatro regresiones en logaritmo con tendencia lineal y variable estacional: con la población en nivel (M1), con su logaritmo (M2), con las intervenciones del anteproyecto, crisis de 1980–1982 y pandemia de 2020–2022 (M3), y con la virtualidad de 2020–2021 en lugar de estas (M4) (@tbl-regresion).
+
+```{r}
+#| label: tbl-regresion
+#| tbl-cap: "UCR. Regresiones estáticas en logaritmo, entrenamiento 1980-1 a 2023-1 y prueba 2023-2 a 2026-1"
+tabla_pdf(
+  tabla_reg %>% transmute(Modelo, AICc, R2_aj, BG_12 = fmt_p(BG_12), RMSE_Test, MAPE_Test),
+  digits = c(0, 2, 3, 0, 2, 2),
+  col.names = c("Modelo", "AICc", "R² ajustado", "Breusch-Godfrey p (12)", "RMSE", "MAPE (%)"),
+  align = c("l", rep("r", 5))
+) %>%
+  row_spec(which.min(tabla_reg$AICc), bold = TRUE)
+```
+
+El finalista es el de menor AICc, **M4** (@eq-regresion). Explica el `r fmt(100 * fila_reg_final$R2_aj, 1)` % de la variabilidad del logaritmo de los títulos, pero sus residuos están autocorrelacionados (Breusch-Godfrey, valor $p$ `r fmt_p(fila_reg_final$BG_12)`), de modo que sus errores estándar no son válidos. Además, como las cuatro regresiones comparten la tendencia lineal, extrapolan un crecimiento que no ocurrió en 2023–2026, y todas tienen un error de prueba alto. Esta falla motiva la regresión dinámica.
+
+### Regresión dinámica
+
+Se partió de la regresión dinámica del anteproyecto, con errores $(2,0,0)(1,0,0)_2$, tendencia lineal, semestre, logaritmo de la población, crisis de 1980–1982 y pandemia de 2020–2022 (X3). Sobre ella se identificaron dos valores atípicos con la regla de la @sec-reglas: 1992-1 (`r fmt(as.numeric(y_train_80)[pos_atipicos[1]], 0)` títulos, $z$ = `r fmt(as.numeric(z_aux)[pos_atipicos[1]], 2)`) y 2004-2 (`r fmt(as.numeric(y_train_80)[pos_atipicos[2]], 0)` títulos, $z$ = `r fmt(as.numeric(z_aux)[pos_atipicos[2]], 2)`).
+
+El modelo nuevo corrige cuatro problemas del original. Reemplaza la tendencia lineal por la diferencia estacional, usando la estructura de errores del finalista SARIMA, porque la serie no es estacionaria y se busca evitar una regresión espuria [@chouchen2024]; con $D = 1$, la variable estacional se anula y la tendencia se convierte en una deriva, ya descartada. Redefine la pandemia como virtualidad, de 2020-1 a 2021-2, porque 2022 ya fue presencial [@ucr2021circularR69] y sus títulos se recuperaron. Elimina la crisis de 1980–1982, que no fue significativa. Y agrega las variables pulso de los dos atípicos. El logaritmo de la población no resultó significativo en este modelo ($|t|$ = `r fmt(t_coef(dyn_loglin2_completo, "logx"), 2)` en logaritmo y `r fmt(t_coef(dyn_nivel2_completo, "logx"), 2)` en escala original), por lo que se excluyó. El modelo se estimó en logaritmo y en escala original. También se evaluó un logito con una cota superior derivada de la población proyectada, pero el perfil del error no mostró una capacidad máxima interior: con los datos disponibles, la serie no muestra una asíntota.
+
+```{r}
+#| label: tbl-dinamica
+#| tbl-cap: "UCR. Regresiones dinámicas, entrenamiento 1980-1 a 2023-1: error de prueba y validez de los residuos"
+tab_dyn_art <- tabla_dyn %>%
+  select(id, RMSE_Test, MAPE_Test) %>%
+  left_join(diag_dyn %>% select(id, LB_12, Brown_Forsythe, BF_mitades, ARCH), by = "id") %>%
+  mutate(
+    Modelo = c("Original del anteproyecto: X3, errores (2,0,0)(1,0,0)[2], log",
+               "Nuevo: intervenciones, errores (0,0,0)(1,1,1)[2], log",
+               "Nuevo: intervenciones, errores (0,0,0)(1,1,1)[2], escala original",
+               "Logito con cota demográfica: X3, errores (2,0,0)(1,0,0)[2]"),
+    Coef = c(ifelse(todos_signif(dyn_loglin), "Sí", "No"), ifelse(todos_signif(dyn_loglin2), "Sí", "No"),
+             ifelse(todos_signif(dyn_nivel2), "Sí", "No"), ifelse(todos_signif(dyn_logito_dem), "Sí", "No")),
+    across(c(LB_12, Brown_Forsythe, BF_mitades, ARCH), fmt_p)
+  ) %>%
+  select(Modelo, RMSE_Test, MAPE_Test, LB_12, Brown_Forsythe, BF_mitades, ARCH, Coef)
+tabla_pdf(
+  tab_dyn_art, digits = c(0, 2, 2, 0, 0, 0, 0, 0),
+  col.names = c("Modelo", "RMSE", "MAPE (%)", "Ljung-Box p (12)", "Brown-Forsythe p (decenios)",
+                "Brown-Forsythe p (mitades)", "ARCH p", "Coeficientes significativos"),
+  align = c("l", rep("r", 7)), anchos = c(5.4, 1.3, 1.4, 1.6, 1.9, 1.9, 1.3, 1.8)
+) %>%
+  row_spec(3, bold = TRUE)
+```
+
+El @tbl-dinamica muestra que el modelo original falla en la prueba (RMSE = `r fmt(v("dyn1", "RMSE_Test"), 1)`), porque su tendencia lineal supone un crecimiento que no ocurrió; además, la varianza de sus residuos baja entre mitades de la muestra y la crisis de 1980 y la población no son significativas. El modelo nuevo en logaritmo mejora el AICc del SARIMA univariado (`r fmt(dyn_loglin2$aicc)` frente a `r fmt(sarima9_80_000_111$aicc)`; ambos comparten la variable respuesta, la transformación y la diferenciación), pero tampoco tiene varianza constante. En escala original, el mismo modelo cumple todas las pruebas y sus coeficientes son significativos. El logito tiene residuos válidos, pero la elasticidad de la población es negativa (`r fmt(coef(dyn_logito_dem)[["logx"]], 2)`), lo que no tiene una interpretación razonable, y su error de prueba es alto. El finalista es la **regresión dinámica con intervenciones y errores SARIMA**$(0,0,0)(1,1,1)_2$ en escala original (@eq-dinamica).
+
+## Comparación de los finalistas
+
+El @tbl-finalistas compara los cuatro finalistas en el conjunto de prueba. Solo dos cumplen la regla de validez: el Holt-Winters amortiguado y la regresión dinámica. Entre ellos, la regresión dinámica tiene el menor RMSE (`r fmt(fin$RMSE_Test)`) y el menor MAE (`r fmt(fin$MAE_Test)`), y es la única con residuos normales; el Holt-Winters tiene un MAPE algo menor (`r fmt(hwf$MAPE_Test)` % frente a `r fmt(fin$MAPE_Test)` %). El SARIMA en logaritmo no es elegible por la varianza decreciente de sus residuos, y la regresión estática, por la autocorrelación de los suyos.
+
+```{r}
+#| label: tbl-finalistas
+#| tbl-cap: "UCR. Finalistas de cada familia en el conjunto de prueba (2023-2 a 2026-1): error de pronóstico y valores p de las pruebas sobre los residuos"
+tab_fin_art <- tabla_final %>%
+  mutate(Familia = c("Suavizamiento exponencial: Holt-Winters aditivo amortiguado (logaritmo)",
+                     "SARIMA(0,0,0)(1,1,1)[2] (logaritmo)",
+                     "Regresión: tendencia, semestre, ln(población) y virtualidad (logaritmo)",
+                     "Regresión dinámica: intervenciones con errores SARIMA (escala original)"),
+         across(c(Autocor_12, Shapiro, BF_decenios, BF_mitades, ARCH), fmt_p)) %>%
+  select(Familia, RMSE_Test, MAE_Test, MAPE_Test, Autocor_12, BF_decenios, BF_mitades, ARCH, Shapiro, Elegible)
+tabla_pdf(
+  tab_fin_art, digits = c(0, 2, 2, 2, 0, 0, 0, 0, 0, 0),
+  col.names = c("Finalista", "RMSE", "MAE", "MAPE (%)", "Autocorrelación (12)", "Brown-Forsythe (decenios)",
+                "Brown-Forsythe (mitades)", "ARCH", "Shapiro-Wilk", "Elegible"),
+  align = c("l", rep("r", 9)), anchos = c(4.3, 1.2, 1.2, 1.2, 1.7, 1.7, 1.7, 1.1, 1.3, 1.2),
+  nota = "Autocorrelación: Ljung-Box para suavizamiento y SARIMA; Breusch-Godfrey para la regresión estática. Elegible: sin autocorrelación, con varianza constante y sin efectos ARCH, al 5 %."
+) %>%
+  row_spec(4, bold = TRUE)
+```
+
+La @fig-prueba muestra los pronósticos de cada finalista frente a los valores observados. La regresión estática sobrestima todos los semestres de prueba. Los otros tres siguen de cerca el patrón semestral, con errores pequeños en ambos semestres.
+
+```{r}
+#| label: fig-prueba
+#| fig-cap: "UCR. Pronósticos de los finalistas (naranja) frente a los títulos observados (negro), 2019-1 a 2026-1. El área sombreada corresponde al conjunto de prueba"
+#| fig-width: 7
+#| fig-height: 4.6
+fig_prueba + labs(title = NULL, subtitle = NULL, y = "Títulos otorgados")
+```
+
+## Modelo elegido y diagnóstico de sus residuos
+
+El modelo elegido es la regresión dinámica con intervenciones y errores SARIMA$(0,0,0)(1,1,1)_2$ en escala original. Reestimado con toda la serie (1980-1 a 2026-1), sus coeficientes son los del @tbl-coeficientes. Con ellos, la @eq-dinamica queda:
+
+$$
+\hat Y_t = `r fmt_m(coef(modelo_final)[["virtualidad"]], 1)`\, V_t `r fmt_m(coef(modelo_final)[[cols_ao[1]]], 1)`\, A_{1,t} `r fmt_m(coef(modelo_final)[[cols_ao[2]]], 1)`\, A_{2,t} + \hat\eta_t, \qquad (1 + `r fmt_m(abs(coef(modelo_final)[["sar1"]]), 3)`\, B^2)(1 - B^2)\,\hat\eta_t = (1 + `r fmt_m(coef(modelo_final)[["sma1"]], 3)`\, B^2)\,\hat\varepsilon_t
+$$ {#eq-final}
+
+con $\hat\sigma$ = `r fmt(sqrt(modelo_final$sigma2), 1)` títulos.
+
+```{r}
+#| label: tbl-coeficientes
+#| tbl-cap: "UCR. Coeficientes del modelo elegido estimado con 1980-1 a 2026-1"
+coef_art <- coef_final %>%
+  mutate(Parametro = c("AR estacional", "MA estacional", "Virtualidad 2020-1 a 2021-2",
+                       "Atípico 1992-1", "Atípico 2004-2")[seq_len(n())]) %>%
+  select(Parametro, Estimacion, Error_Est, Estadistico_t)
+tabla_pdf(
+  coef_art, digits = c(0, 3, 3, 2),
+  col.names = c("Parámetro", "Estimación", "Error estándar", "t (valor absoluto)"),
+  align = c("l", "r", "r", "r")
+)
+```
+
+Todos los coeficientes son significativos al 5 %. La virtualidad redujo los títulos en `r fmt(abs(coef(modelo_final)[["virtualidad"]]), 0)` por semestre en 2020 y 2021. Los términos estacionales indican que cada semestre se explica sobre todo por el mismo semestre del año anterior; como $\hat\Phi_1$ y $\hat\Theta_1$ tienen signos opuestos y magnitudes cercanas, se compensan en parte, y el pronóstico se parece a repetir el nivel reciente de cada semestre.
+
+```{r}
+#| label: fig-residuos
+#| fig-cap: "Residuos del modelo elegido estimado con 1980-1 a 2026-1: serie, ACF e histograma con la densidad normal (naranja)"
+#| fig-width: 7
+#| fig-height: 4
+res_f  <- residuals(modelo_final)
+df_res <- data.frame(anio = as.numeric(time(res_f)), r = as.numeric(res_f))
+estilo_r <- theme(plot.title = element_text(size = 9, face = "bold"), axis.title = element_text(size = 8))
+(ggplot(df_res, aes(anio, r)) + geom_hline(yintercept = 0, color = paleta_ucr[["gris2"]]) +
+   geom_line(color = paleta[["azul"]], linewidth = 0.5) + geom_point(color = paleta[["azul"]], size = 0.8) +
+   labs(title = "Residuos", x = "Año", y = "Títulos") + estilo_r) /
+  ((ggAcf(res_f, lag.max = 24) + labs(title = "ACF de los residuos", x = "Rezago", y = NULL) + estilo_r) +
+     (ggplot(df_res, aes(r)) +
+        geom_histogram(aes(y = after_stat(density)), bins = 20, fill = paleta[["azul"]], color = "white") +
+        stat_function(fun = dnorm, args = list(mean = mean(df_res$r), sd = sd(df_res$r)),
+                      color = paleta[["naranja"]], linewidth = 0.8) +
+        labs(title = "Histograma y densidad normal", x = "Residuo", y = "Densidad") + estilo_r))
+```
+
+La @fig-residuos muestra residuos sin patrón en el tiempo, sin autocorrelaciones fuera de las bandas y con una distribución aproximadamente simétrica. Las pruebas lo confirman: Ljung-Box con 12 rezagos (valor $p$ = `r fmt_p(diag_final$LB_12)`), Shapiro-Wilk (`r fmt_p(diag_final$Shapiro)`), Brown-Forsythe entre decenios (`r fmt_p(diag_final$Brown_Forsythe)`) y entre mitades (`r fmt_p(diag_final$BF_mitades)`) y efectos ARCH (`r fmt_p(diag_final$ARCH)`). Al cumplirse la normalidad y la varianza constante, los intervalos de predicción son confiables.
+
+## Pronóstico final
+
+La @fig-pronostico y el @tbl-pronostico presentan el pronóstico de 2026-2 a 2030-2. La serie se mantiene estable: alrededor de `r fmt(mean(tabla_pronostico$Pronostico[grepl("-1$", tabla_pronostico$Periodo)]), 0)` títulos en el I semestre y `r fmt(mean(tabla_pronostico$Pronostico[grepl("-2$", tabla_pronostico$Periodo)]), 0)` en el II. Para los años del PAOI se esperan `r fmt(anual_fc[["2027"]], 0)` títulos en 2027, `r fmt(anual_fc[["2028"]], 0)` en 2028, `r fmt(anual_fc[["2029"]], 0)` en 2029 y `r fmt(anual_fc[["2030"]], 0)` en 2030. Como el modelo tiene una tendencia estocástica, la incertidumbre crece con el horizonte: en 2030-1, el intervalo de 95 % va de `r fmt(tabla_pronostico$Inf_95[tabla_pronostico$Periodo == "2030-1"], 0)` a `r fmt(tabla_pronostico$Sup_95[tabla_pronostico$Periodo == "2030-1"], 0)` títulos.
+
+```{r}
+#| label: fig-pronostico
+#| fig-cap: "UCR. Títulos otorgados observados (2006-2 a 2026-1) y pronóstico del modelo elegido (2026-2 a 2030-2) con intervalos de predicción de 80 % y 95 %"
+#| fig-width: 7
+#| fig-height: 3.6
+fig_final + labs(title = NULL, subtitle = NULL, y = "Títulos otorgados")
+```
+
+```{r}
+#| label: tbl-pronostico
+#| tbl-cap: "UCR. Pronóstico de los títulos otorgados por semestre e intervalos de predicción, 2026-2 a 2030-2"
+tabla_pdf(
+  tabla_pronostico, digits = 0,
+  col.names = c("Semestre", "Pronóstico", "Inferior 80 %", "Superior 80 %", "Inferior 95 %", "Superior 95 %"),
+  align = c("l", rep("r", 5))
+)
+```
+
+# Conclusiones
+
+**Modelo elegido.** Para pronosticar la serie semestral de títulos otorgados por la UCR se recomienda la regresión dinámica con intervenciones y errores SARIMA$(0,0,0)(1,1,1)_2$ en escala original. Fue el único finalista que cumplió a la vez todas las reglas: residuos sin autocorrelación, normales, con varianza constante y sin efectos ARCH, y coeficientes significativos con signo esperado. Además, tuvo el menor error de prueba entre los modelos válidos (RMSE de `r fmt(fin$RMSE_Test, 1)` títulos por semestre y MAPE de `r fmt(fin$MAPE_Test)` %). Su pronóstico para 2027–2030 ronda los `r fmt(mean(anual_fc), 0)` títulos anuales.
+
+**Hallazgos.**
+
+-   La serie dejó de crecer después de 2022. Los modelos con tendencia lineal determinística, como las regresiones estáticas y la regresión dinámica del anteproyecto, extrapolan el crecimiento pasado y sobrestiman la prueba. La tendencia estocástica de la diferencia estacional se adaptó mejor a ese cambio.
+-   La escala importa: en logaritmo, la varianza de los residuos disminuye con el tiempo, porque la serie se vuelve proporcionalmente más estable a medida que crece. En escala original esa varianza es constante, salvo en el SARIMA, que en esa escala pierde significancia o deja autocorrelación.
+-   La virtualidad de 2020 y 2021 redujo los títulos en unos `r fmt(abs(coef(modelo_final)[["virtualidad"]]), 0)` por semestre. Separar esa caída temporal de la dinámica estacional es lo que permite a la regresión dinámica superar al SARIMA univariado.
+-   La población de 17 a 24 años no fue significativa una vez considerada la tendencia estocástica, ni mostró correlación cruzada con los títulos en ningún rezago. Una explicación posible, que este trabajo no prueba, es que en el periodo observado el número de títulos dependa más de los cupos de admisión de la Universidad que del tamaño de la cohorte.
+
+**Limitaciones.**
+
+-   El conjunto de prueba tiene solo seis semestres, por lo que las diferencias pequeñas entre modelos deben leerse con cautela.
+-   Los atípicos de 1992-1 y 2004-2 se identificaron con una regla estadística; no se encontró una explicación institucional que los respalde. Además, se detectaron con un modelo auxiliar en logaritmo; con un modelo auxiliar en escala original, solo 1992-1 supera el umbral.
+-   El modelo no incorpora información sobre matrícula ni cupos de admisión. Además, la población de 17 a 24 años bajaría de `r fmt(pob_2026, 0)` personas en 2026-1 a `r fmt(pob_2040, 0)` en 2040-1; si esa caída llega a reducir la demanda de cupos, podría afectar la serie después del horizonte analizado.
+-   Los datos del SI-UCR son cortes de los registros administrativos y pueden diferir de extracciones posteriores.
+
+**Recomendaciones.**
+
+-   Reestimar el modelo cada semestre con el dato nuevo y revisar sus supuestos antes de cada formulación del PAOI.
+-   Incorporar como covariables la matrícula y los cupos de admisión, que pueden anticipar mejor los títulos que la población de 17 a 24 años.
+-   Extender el análisis a las series de títulos de pregrado y grado por sede y tipo de carrera (STEM y no STEM) con modelos multivariados, como se propuso en el anteproyecto.
+
+# Referencias bibliográficas
+
+::: {#refs}
+:::
+
+# Anexo {#sec-anexo}
+
+El código que genera este artículo y todos sus cuadros y figuras está disponible en \textcolor{red}{[Completar: enlace al repositorio de GitHub]}. El repositorio contiene:
+
+-   `XS0127_SeriesTemporales-Articulo-TitulosOtorgados_2026.qmd`: este artículo. Al renderizarlo ejecuta el análisis completo.
+-   `TF_Codigo.qmd`: el código reproducible del análisis, de la importación de los datos a la comparación final y el pronóstico.
+-   `Diplomas_Pob17-24-Sem_1976-2026.csv`: serie semestral de títulos otorgados y población de 17 a 24 años, 1976-1 a 2026-1.
+-   `datos_proyeccion-pob17-24-semestral-2026-2100.csv`: proyección semestral de la población de 17 a 24 años, 2026-2 a 2100-1.
+-   `referencias.bib`, `referencias_articulo.bib` y `apa.csl`: bibliografía y estilo de citación. El archivo `paquetes.bib` se genera al renderizar.
